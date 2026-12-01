@@ -11,7 +11,7 @@
  *   show_correlation: true
  *   show_curve: true      # heating curve / fixed flow chart (needs a flow setpoint sensor)
  */
-const CARD_VERSION = "1.0.5";
+const CARD_VERSION = "1.0.6";
 
 const I18N = {
   en: {
@@ -1217,10 +1217,11 @@ const STYLE = `
   .gl { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--secondary-text-color); }
   .tdem { fill: color-mix(in srgb, var(--bm-burn) 9%, transparent); }
   .tburn { fill: color-mix(in srgb, var(--bm-burn) 14%, transparent); }
-  .lflow, .lret { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .lflow, .lret, .ltgt { fill: none; stroke-width: 1px; vector-effect: non-scaling-stroke; }
+  .lflow, .lret { stroke-linecap: round; stroke-linejoin: round; }
   .lflow { stroke: var(--bm-burn); } .lret { stroke: var(--primary-color); }
-  .ltgt { fill: none; stroke: var(--secondary-text-color); stroke-width: 1.2; stroke-dasharray: 4 3; }
-  .sample { stroke-dasharray: none; stroke-width: 1.5; }
+  .ltgt { stroke: var(--secondary-text-color); stroke-dasharray: 4 3; }
+  .sample { stroke-dasharray: none; }
   .cur { stroke: var(--primary-text-color); stroke-width: 1; opacity: .5; pointer-events: none; }
   .legend.wrapl { flex-wrap: wrap; gap: 4px 12px; }
   .lc { width: 14px; height: 0; border-top: 2px solid; display: inline-block; }

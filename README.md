@@ -14,7 +14,7 @@ Once Boiler Scope has been published to a public GitHub repository, you can inst
 
 ## Install manually
 
-1. Extract `Boiler-Scope-v1.0.5.zip` on your computer.
+1. Extract `Boiler-Scope-v1.0.6.zip` on your computer.
 2. Copy the extracted `custom_components/boiler_scope` folder into the `custom_components` folder on your Home Assistant server, alongside `configuration.yaml`. Create `custom_components` if needed. On Home Assistant OS, the resulting manifest path should be `/config/custom_components/boiler_scope/manifest.json`.
 3. Restart Home Assistant. Go to **Settings → Devices & services → Add integration** and search for **Boiler Scope**.
 4. Give the boiler a name and select an existing entity that indicates burner firing or heat demand. Set **State meaning burner on** to the value that represents active heating. Use `on` for a switch or binary sensor, `heating` for a climate entity's `hvac_action`, or a threshold such as `>60` for a numeric power sensor.
@@ -37,7 +37,7 @@ entity: sensor.boiler_status
 mode: full
 ```
 
-Boiler Scope registers the JavaScript module automatically on dashboards with resources managed in the UI. If the card is missing after a reload, check **Settings → Dashboards → ⋮ → Resources** for `/boiler_scope/boiler-scope-card.js?v=1.0.5` as a **JavaScript module**. Add the entry if it is missing. If you manage resources in YAML, add that same URL to your existing `lovelace.resources` list with `type: module` and reload resources or restart. [Home Assistant resource registration](https://contributors.home-assistant.io/frontend/custom-ui/resources/)
+Boiler Scope registers the JavaScript module automatically on dashboards with resources managed in the UI. If the card is missing after a reload, check **Settings → Dashboards → ⋮ → Resources** for `/boiler_scope/boiler-scope-card.js?v=1.0.6` as a **JavaScript module**. Add the entry if it is missing. If you manage resources in YAML, add that same URL to your existing `lovelace.resources` list with `type: module` and reload resources or restart. [Home Assistant resource registration](https://contributors.home-assistant.io/frontend/custom-ui/resources/)
 
 The 24-hour chart uses raw flow, return, and target readings from Home Assistant Recorder. Each reading is held until the next recorded state, and unavailable states appear as gaps. Hover or tap to see the original values and units. Make sure the source temperature entities are included in Recorder if you want historical lines.
 
