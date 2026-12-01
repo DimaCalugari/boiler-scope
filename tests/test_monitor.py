@@ -416,6 +416,33 @@ async def test_card_resource_registration(hass: HomeAssistant):
     assert len(items) == 1 and items[0]["url"].endswith("v=9.9.9")
 
 
+async def test_card_resource_after_boiler_readded(hass: HomeAssistant, hass_client):
+    """Serve the card and restore its resource after the last entry is re-added."""
+    from homeassistant.setup import async_setup_component
+
+    from custom_components.boiler_scope import _lovelace_resources
+    from custom_components.boiler_scope.const import CARD_URL, VERSION
+
+    assert await async_setup_component(hass, "lovelace", {})
+    client = await hass_client()
+    await burner(hass, False)
+    entry = await setup(hass)
+
+    resources = _lovelace_resources(hass)
+    assert resources is not None
+    url = f"{CARD_URL}?v={VERSION}"
+    assert any(item["url"] == url for item in resources.async_items())
+    async with client.get(url) as response:
+        assert response.status == 200
+        assert f'const CARD_VERSION = "{VERSION}";' in await response.text()
+
+    await hass.config_entries.async_remove(entry.entry_id)
+    assert all(item["url"] != url for item in resources.async_items())
+
+    await setup(hass)
+    assert sum(item["url"] == url for item in resources.async_items()) == 1
+
+
 async def test_burner_unavailable_during_burn(hass: HomeAssistant, freezer):
     """Burner entity drops out mid-burn for 2 h: no phantom burn time, hours left out, no false short cycle."""
     freezer.move_to("2026-11-10 00:00:30+02:00")
