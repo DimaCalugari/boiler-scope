@@ -14,7 +14,7 @@ Once Boiler Scope has been published to a public GitHub repository, you can inst
 
 ## Install manually
 
-1. Extract `Boiler-Scope-v1.0.1.zip` on your computer.
+1. Extract `Boiler-Scope-v1.0.2.zip` on your computer.
 2. Copy the extracted `custom_components/boiler_scope` folder into the `custom_components` folder on your Home Assistant server, alongside `configuration.yaml`. Create `custom_components` if needed. On Home Assistant OS, the resulting manifest path should be `/config/custom_components/boiler_scope/manifest.json`.
 3. Restart Home Assistant. Go to **Settings → Devices & services → Add integration** and search for **Boiler Scope**.
 4. Give the boiler a name and select an existing entity that indicates burner firing or heat demand. Set **State meaning burner on** to the value that represents active heating. Use `on` for a switch or binary sensor, `heating` for a climate entity's `hvac_action`, or a threshold such as `>60` for a numeric power sensor.
@@ -24,8 +24,10 @@ The [Home Assistant configuration guide](https://www.home-assistant.io/docs/conf
 
 ## Add the dashboard card
 
-1. Finish setting up Boiler Scope under **Settings → Devices & services**. Reload your browser once the boiler's **Status** sensor exists. Open a dashboard and choose **Edit dashboard → Add card → Boiler Scope**.
+1. Finish setting up Boiler Scope under **Settings → Devices & services**. Reload your browser once the boiler's **Status** sensor exists. Open a dashboard and choose **Edit dashboard → Add card → By card → Boiler Scope**.
 2. Choose the **Status** sensor created by Boiler Scope. You can find its exact entity ID on the integration's device page. Select **Full** for the tabs and graphs or **Compact** for a smaller card.
+
+For a double-width card on a Sections dashboard, edit the section and set its width to two columns. In the card's **Layout** tab, enable **Use recommended size** or **Full width**. Full mode will fill the section and the charts will resize to the space available. [Home Assistant card sizing](https://www.home-assistant.io/dashboards/cards/#resizing-a-card)
 
 You can also add a manual card with the following YAML. Replace `sensor.boiler_status` with the entity ID from your installation.
 
@@ -35,7 +37,7 @@ entity: sensor.boiler_status
 mode: full
 ```
 
-Boiler Scope registers the JavaScript module automatically on dashboards with resources managed in the UI. If the card is missing after a reload, check **Settings → Dashboards → ⋮ → Resources** for `/boiler_scope/boiler-scope-card.js?v=1.0.1` as a **JavaScript module**. Add the entry if it is missing. If you manage resources in YAML, add that same URL to your existing `lovelace.resources` list with `type: module` and reload resources or restart. [Home Assistant resource registration](https://contributors.home-assistant.io/frontend/custom-ui/resources/)
+Boiler Scope registers the JavaScript module automatically on dashboards with resources managed in the UI. If the card is missing after a reload, check **Settings → Dashboards → ⋮ → Resources** for `/boiler_scope/boiler-scope-card.js?v=1.0.2` as a **JavaScript module**. Add the entry if it is missing. If you manage resources in YAML, add that same URL to your existing `lovelace.resources` list with `type: module` and reload resources or restart. [Home Assistant resource registration](https://contributors.home-assistant.io/frontend/custom-ui/resources/)
 
 The temperature lines in the 24-hour chart use Home Assistant Recorder history. Make sure the source temperature entities are included in Recorder if you want historical lines.
 

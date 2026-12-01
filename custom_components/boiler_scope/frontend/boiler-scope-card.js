@@ -11,7 +11,7 @@
  *   show_correlation: true
  *   show_curve: true      # heating curve / fixed flow chart (needs a flow setpoint sensor)
  */
-const CARD_VERSION = "1.0.1";
+const CARD_VERSION = "1.0.2";
 
 const I18N = {
   en: {
@@ -170,12 +170,24 @@ class BoilerScopeCard extends HTMLElement {
     this._render();
   }
 
+  connectedCallback() {
+    if (this._plotSizer) {
+      this.shadowRoot.querySelectorAll(".plot").forEach((plot) => this._plotSizer.observe(plot));
+    }
+  }
+
+  disconnectedCallback() {
+    this._plotSizer?.disconnect();
+  }
+
   getCardSize() {
-    return this._config?.mode === "compact" ? 2 : 9;
+    return this._config?.mode === "compact" ? 2 : 12;
   }
 
   getGridOptions() {
-    return this._config?.mode === "compact" ? { columns: 12, rows: 2, min_rows: 2 } : { columns: 12, min_columns: 6 };
+    return this._config?.mode === "compact"
+      ? { columns: 12, rows: 2, min_rows: 2 }
+      : { columns: "full", rows: "auto", min_columns: 6 };
   }
 
   get _t() {
@@ -258,16 +270,31 @@ class BoilerScopeCard extends HTMLElement {
       });
     });
     card.addEventListener("click", () => { if (this._pinned) this._hideTip(); });
-    root.querySelectorAll(".plot").forEach((el) => this._wirePlot(el));
+    const plots = root.querySelectorAll(".plot");
+    if (!plots.length) return;
+    this._plotSizer ??= new ResizeObserver((entries) => {
+      for (const { target, contentRect } of entries) {
+        const id = target.dataset.plot;
+        const width = Math.round(contentRect.width);
+        if (width < 100 || width === this._plots[id]?._geo.W || !target.isConnected) continue;
+        this._hideTip();
+        this._redrawPlot(id, width);
+      }
+    });
+    for (const plot of plots) {
+      this._wirePlot(plot);
+      if (this.isConnected) this._plotSizer.observe(plot);
+    }
   }
 
   // ------------------------------------------------------- zoomable scatter
-  // cfg: { full:{x0,x1,y0,y1}, H, xFmt, yFmt, layers(X,Y,dom)->svg, points:[{x,y,cls,op,tip}] }
+  // Plot geometry is measured in screen pixels to keep labels and gestures consistent.
   _plot(id, cfg) {
     this._plots = this._plots || {};
     this._zoom = this._zoom || {};
+    const width = this._plots[id]?._geo.W;
     this._plots[id] = cfg;
-    return `<div class="plot ${this._zoom[id] ? "zoomed" : ""}" data-plot="${id}">${this._plotInner(id)}</div>`;
+    return `<div class="plot ${this._zoom[id] ? "zoomed" : ""}" data-plot="${id}">${this._plotInner(id, width)}</div>`;
   }
 
   _plotDomain(id) {
@@ -286,18 +313,21 @@ class BoilerScopeCard extends HTMLElement {
     return { x0, x1, y0, y1 };
   }
 
-  _plotInner(id) {
+  _plotInner(id, W = 400) {
     const t = this._t;
     const cfg = this._plots[id];
-    const W = 320, H = cfg.H || 160, P = { l: 32, r: 10, t: 10, b: 22, ...(cfg.pad || {}) };
+    const H = Math.round(Math.min(cfg.maxHeight, Math.max(cfg.minHeight, W * 0.44)));
+    const P = { l: W < 330 ? 36 : 44, r: W < 330 ? 24 : 32, t: 16, b: 30 };
     const d = this._plotDomain(id);
     const X = (v) => P.l + ((v - d.x0) / (d.x1 - d.x0)) * (W - P.l - P.r);
     const Y = (v) => H - P.b - ((v - d.y0) / (d.y1 - d.y0)) * (H - P.t - P.b);
-    const xt = niceTicks(d.x0, d.x1, 6), yt = niceTicks(d.y0, d.y1, 4);
+    const xCount = W >= 670 ? 8 : W >= 420 ? 6 : 4;
+    const xt = niceTicks(d.x0, d.x1, xCount);
+    const yt = niceTicks(d.y0, d.y1, H >= 300 ? 6 : 4);
     let axes = `<line x1="${P.l}" x2="${W - P.r}" y1="${H - P.b}" y2="${H - P.b}" class="ax"/>`;
-    const xlist = cfg.xTicks ? cfg.xTicks(d) : xt.ticks.map((x) => [x, cfg.xFmt(tickFmt(x, xt.step))]);
+    const xlist = cfg.xTicks ? cfg.xTicks(d, xCount) : xt.ticks.map((x) => [x, cfg.xFmt(tickFmt(x, xt.step))]);
     xlist.forEach(([x, lab]) => {
-      axes += `<text x="${X(x)}" y="${H - 6}" class="axl" text-anchor="middle">${lab}</text>`;
+      axes += `<text x="${X(x)}" y="${H - 10}" class="axl" text-anchor="middle">${lab}</text>`;
       if (cfg.xGrid) axes += `<line x1="${X(x)}" x2="${X(x)}" y1="${P.t}" y2="${H - P.b}" class="grd"/>`;
     });
     yt.ticks.forEach((y) => { axes += `<text x="${P.l - 5}" y="${Y(y) + 3}" class="axl" text-anchor="end">${cfg.yFmt(tickFmt(y, yt.step))}</text><line x1="${P.l}" x2="${W - P.r}" y1="${Y(y)}" y2="${Y(y)}" class="grd"/>`; });
@@ -306,25 +336,29 @@ class BoilerScopeCard extends HTMLElement {
       `<circle cx="${X(p.x).toFixed(1)}" cy="${Y(p.y).toFixed(1)}" r="${p.cls === "hdot" ? r - 0.4 : r}" class="${p.cls}" style="opacity:${p.op ?? 1}"/>`).join("");
     cfg._geo = { W, H, P, d };
     const zoomed = !!this._zoom[id];
-    return `<svg class="corr ${zoomed ? "zoomed" : ""}" viewBox="0 0 ${W} ${H}">
+    return `
+      <div class="plot-head">
+        <div class="plot-title">${cfg.heading}</div>
+        <div class="zbtns">
+          <button type="button" data-z="in" title="${esc(t.z_in)}" aria-label="${esc(t.z_in)}">+</button>
+          <button type="button" data-z="out" title="${esc(t.z_out)}" aria-label="${esc(t.z_out)}" ${zoomed ? "" : "disabled"}>−</button>
+          ${zoomed ? `<button type="button" data-z="reset" title="${esc(t.z_reset)}" aria-label="${esc(t.z_reset)}">⟲</button>` : ""}
+        </div>
+      </div>
+      <svg class="corr ${zoomed ? "zoomed" : ""}" viewBox="0 0 ${W} ${H}">
         <defs><clipPath id="clip-${id}"><rect x="${P.l}" y="${P.t - 4}" width="${W - P.l - P.r}" height="${H - P.t - P.b + 4}"/></clipPath></defs>
         ${axes}
         <g clip-path="url(#clip-${id})">${cfg.layers ? cfg.layers(X, Y, d) : ""}${dots}
           <circle class="hl" r="7" visibility="hidden"/>
           <line class="cur" y1="${P.t}" y2="${H - P.b}" visibility="hidden"/></g>
         <rect class="sel" visibility="hidden"/>
-      </svg>
-      <div class="zbtns">
-        <button data-z="in" title="${esc(t.z_in)}" aria-label="${esc(t.z_in)}">+</button>
-        <button data-z="out" title="${esc(t.z_out)}" aria-label="${esc(t.z_out)}" ${zoomed ? "" : "disabled"}>−</button>
-        ${zoomed ? `<button data-z="reset" title="${esc(t.z_reset)}" aria-label="${esc(t.z_reset)}">⟲</button>` : ""}
-      </div>`;
+      </svg>`;
   }
 
-  _redrawPlot(id) {
+  _redrawPlot(id, width = this._plots[id]._geo.W) {
     const el = this.shadowRoot.querySelector(`.plot[data-plot="${id}"]`);
     if (!el) return;
-    el.innerHTML = this._plotInner(id);
+    el.innerHTML = this._plotInner(id, width);
     el.classList.toggle("zoomed", !!this._zoom[id]);
     this._wirePlot(el);
   }
@@ -431,7 +465,7 @@ class BoilerScopeCard extends HTMLElement {
       return toData(p.sx, p.sy);
     };
     el.addEventListener("pointerdown", (ev) => {
-      if (ev.target.closest?.("button")) return;
+      if (!ev.target.closest?.("svg")) return;
       try { el.setPointerCapture(ev.pointerId); } catch (e) { /* synthetic events */ }
       ptrs.set(ev.pointerId, { clientX: ev.clientX, clientY: ev.clientY });
       moved = false;
@@ -443,7 +477,7 @@ class BoilerScopeCard extends HTMLElement {
     });
     el.addEventListener("pointermove", (ev) => {
       if (!ptrs.has(ev.pointerId)) {
-        if (ev.pointerType === "mouse" && !this._pinned && !ev.target.closest?.("button")) showNear(ev, false);
+        if (ev.pointerType === "mouse" && !this._pinned && ev.target.closest?.("svg")) showNear(ev, false);
         return;
       }
       ptrs.set(ev.pointerId, { clientX: ev.clientX, clientY: ev.clientY });
@@ -521,6 +555,7 @@ class BoilerScopeCard extends HTMLElement {
   // ------------------------------------------------------------------ render
   _render() {
     if (!this.shadowRoot || !this._config) return;
+    this._plotSizer?.disconnect();
     const t = this._t;
     const st = this._hass?.states[this._config.entity];
     if (!st || st.attributes?.monitor !== "boiler_scope") {
@@ -629,20 +664,30 @@ class BoilerScopeCard extends HTMLElement {
       v: cyc == null ? "–" : `${fmt(cyc, 1)}/h`,
       cls: a.short_cycling ? "bad" : cyc == null ? "none" : cyc <= 3 ? "good" : cyc <= 5 ? "warn" : "bad" });
     const health = `<div class="pills">${pills.map((x) => `
-      <div class="pill ${x.cls}" data-ent="${esc(x.ent || "")}"><ha-icon icon="${x.icon}"></ha-icon><span>${esc(x.l)}</span><b>${esc(x.v)}</b></div>`).join("")}</div>`;
+      <button type="button" class="pill ${x.cls}" data-ent="${esc(x.ent || "")}" ${x.ent ? "" : "disabled"}>
+        <span class="metric-icon"><ha-icon icon="${x.icon}"></ha-icon></span>
+        <span class="metric-label">${esc(x.l)}</span>
+        <strong>${esc(x.v)}</strong>
+      </button>`).join("")}</div>`;
 
-    // live temperatures
     const temps = [
-      a.sources?.flow && { k: a.sources.flow, l: t.flow, v: a.flow, u: "°C" },
-      a.sources?.setpoint && { k: a.sources.setpoint, v: a.flow_target, u: "°C",
-        l: t.target, sub: a.regulation_mode ? (a.regulation_mode === "fixed" ? t.m_fixed : t.m_curve) : "" },
-      a.sources?.return && { k: a.sources.return, l: t.ret, v: a.return, u: "°C",
-        cls: a.return != null && a.return > a.thresholds?.return ? "bad" : "good" },
-      a.sources?.flow && a.sources?.return && { k: a.entities?.delta_t, l: t.dt, v: s.delta_t, u: "°C" },
-      a.sources?.outdoor && { k: a.sources.outdoor, l: t.outdoor, v: a.outdoor, u: "°C" },
+      a.sources?.flow && { k: a.sources.flow, l: t.flow, v: a.flow, cls: "flow", icon: "mdi:thermometer-chevron-up" },
+      a.sources?.setpoint && { k: a.sources.setpoint, l: t.target, v: a.flow_target, cls: "target", icon: "mdi:target",
+        sub: a.regulation_mode ? (a.regulation_mode === "fixed" ? t.m_fixed : t.m_curve) : "" },
+      a.sources?.return && { k: a.sources.return, l: t.ret, v: a.return, icon: "mdi:thermometer-chevron-down",
+        cls: a.return != null && a.return > a.thresholds?.return ? "return bad" : "return" },
+      a.sources?.flow && a.sources?.return && { k: a.entities?.delta_t, l: t.dt, v: s.delta_t, cls: "delta", icon: "mdi:thermometer-lines" },
+      a.sources?.outdoor && { k: a.sources.outdoor, l: t.outdoor, v: a.outdoor, cls: "outdoor", icon: "mdi:weather-partly-cloudy" },
     ].filter(Boolean);
     const tempsHtml = temps.length ? `<div class="temps">${temps.map((x) => `
-      <div class="temp ${x.cls || ""}" data-ent="${esc(x.k || "")}"><span>${esc(x.l)}</span><b>${fmt(x.v, x.d ?? 1)}<small>${x.u}</small></b>${x.sub ? `<em>${esc(x.sub)}</em>` : ""}</div>`).join("")}</div>` : "";
+      <button type="button" class="temp ${x.cls}" data-ent="${esc(x.k || "")}" ${x.k ? "" : "disabled"}>
+        <span class="metric-icon"><ha-icon icon="${x.icon}"></ha-icon></span>
+        <span class="metric-copy">
+          <span class="metric-label">${esc(x.l)}</span>
+          <strong>${fmt(x.v)}<small>°C</small></strong>
+          ${x.sub ? `<span class="metric-sub">${esc(x.sub)}</span>` : ""}
+        </span>
+      </button>`).join("")}</div>` : "";
 
     // tiles, grouped
     const groups = [
@@ -676,7 +721,7 @@ class BoilerScopeCard extends HTMLElement {
       </div>`).join("")}</div></div>`).join("");
 
     const chart = this._config.show_timeline ? this._tl24(a) : "";
-    return `${health}${tempsHtml}${chart}${tiles}`;
+    return `${health}${tempsHtml}${chart}<div class="metrics">${tiles}</div>`;
   }
 
   // Flow / return / target temperatures for the last 24 h, from the recorder.
@@ -750,9 +795,9 @@ class BoilerScopeCard extends HTMLElement {
       return out;
     };
     const tz = -new Date().getTimezoneOffset() * 60;
-    const xTicks = (d) => {
+    const xTicks = (d, count) => {
       const span = d.x1 - d.x0;
-      const st = [300, 600, 900, 1800, 3600, 7200, 10800, 21600].find((v) => span / v <= 6) || 21600;
+      const st = [300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600].find((v) => span / v <= count) || 21600;
       const out = [];
       for (let v = Math.ceil((d.x0 + tz) / st) * st - tz; v <= d.x1; v += st) {
         out.push([v, new Date(v * 1000).toLocaleTimeString(this._lang, { hour: "2-digit", minute: "2-digit" })]);
@@ -772,8 +817,9 @@ class BoilerScopeCard extends HTMLElement {
       ]);
     };
     const plot = this._plot("tl24", {
-      full: { x0: t0, x1: now, y0, y1 }, H: 190, xOnly: true, minW: 900, xGrid: true,
-      pad: { l: 28, r: 6, t: 34 }, xTicks, xFmt: (v) => v, yFmt: (v) => `${v}°`, layers, points: [], hover,
+      heading: esc(t.last24), full: { x0: t0, x1: now, y0, y1 },
+      minHeight: 252, maxHeight: 410, xOnly: true, minW: 900, xGrid: true,
+      xTicks, yFmt: (v) => `${v}°`, layers, points: [], hover,
     });
     const hasT = a.sources?.flow || a.sources?.return;
     const legend = `<div class="legend wrapl">
@@ -783,7 +829,7 @@ class BoilerScopeCard extends HTMLElement {
       <span><i class="lb burn"></i>${esc(t.l_flame)}</span>
       ${dems.length ? `<span><i class="lb dem"></i>${esc(t.l_dem)}</span>` : ""}</div>`;
     const note = hasT && !this._hist ? `<div class="muted small">${esc(t.no_hist)}</div>` : "";
-    return `<div class="sec">${esc(t.last24)}</div>${plot}${legend}${note}`;
+    return `${plot}${legend}${note}`;
   }
 
   _condCls(v) {
@@ -872,9 +918,9 @@ class BoilerScopeCard extends HTMLElement {
     const fixed = mode === "fixed";
     const all = a.curve_points || [];
     const pts = mode ? all.filter((p) => p[3] === (fixed ? 0 : 1)) : all;
-    const title = `<div class="sec">${esc(fixed ? t.fixed_title : t.curve_title)}${
-      mode ? ` <span class="mchip ${fixed ? "fixed" : "curve"}">${esc(fixed ? t.mode_fixed : t.mode_curve)}</span>` : ""}</div>`;
-    if (!pts.length) return `${title}<div class="muted small">${esc(t.no_points)}</div>`;
+    const title = `${esc(fixed ? t.fixed_title : t.curve_title)}${
+      mode ? ` <span class="mchip ${fixed ? "fixed" : "curve"}">${esc(fixed ? t.mode_fixed : t.mode_curve)}</span>` : ""}`;
+    if (!pts.length) return `<div class="sec">${title}</div><div class="muted small">${esc(t.no_points)}</div>`;
 
     const xs = pts.map((p) => p[0]);
     let xmin = Math.floor(Math.min(...xs) - 1), xmax = Math.ceil(Math.max(...xs) + 1);
@@ -911,7 +957,8 @@ class BoilerScopeCard extends HTMLElement {
       return out;
     };
     const plot = this._plot("curve", {
-      full: { x0: xmin, x1: xmax, y0: ymin, y1: ymax }, H: 160,
+      heading: title, full: { x0: xmin, x1: xmax, y0: ymin, y1: ymax },
+      minHeight: 216, maxHeight: 350,
       xFmt: (v) => `${v}°`, yFmt: (v) => `${v}°`, layers, points,
     });
 
@@ -928,7 +975,7 @@ class BoilerScopeCard extends HTMLElement {
     }
     const legend = `<div class="legend">${fixed ? `<span><i class="lline"></i>${esc(t.fixed_at)}</span>` : `<span><i class="ldot"></i>${esc(t.leg_target)}</span>`}<span><i class="lhdot"></i>${esc(t.leg_actual)}</span></div>`;
     const note = !fixed && !fit ? `<div class="muted small">${esc(t.need_curve)}</div>` : "";
-    return `${title}${plot}${legend}${note}<div class="cfoot">${parts.join("")}</div>`;
+    return `${plot}${legend}${note}<div class="cfoot">${parts.join("")}</div>`;
   }
 
   _corr(a) {
@@ -938,8 +985,8 @@ class BoilerScopeCard extends HTMLElement {
     const reg = a.regression;
     const kwh = reg?.metric === "kwh" || (!reg && a.sources?.power);
     const yv = (p) => (kwh ? p.kwh : p.burn_h) ?? 0;
-    const head = `<div class="sec">${esc(kwh ? t.corr_kwh : t.corr)}</div>`;
-    if (pts.length < 3) return `${head}<div class="muted small">${esc(t.not_enough)}</div>`;
+    const heading = esc(kwh ? t.corr_kwh : t.corr);
+    if (pts.length < 3) return `<div class="sec">${heading}</div><div class="muted small">${esc(t.not_enough)}</div>`;
     const xs = pts.map((p) => p.outdoor);
     let xmin = Math.min(...xs), xmax = Math.max(...xs);
     if (reg?.balance_point != null && reg.balance_point < 30) xmax = Math.max(xmax, reg.balance_point);
@@ -954,7 +1001,8 @@ class BoilerScopeCard extends HTMLElement {
       return out;
     };
     const plot = this._plot("corr", {
-      full: { x0: xmin, x1: xmax, y0: 0, y1: ymax }, H: 150,
+      heading, full: { x0: xmin, x1: xmax, y0: 0, y1: ymax },
+      minHeight: 216, maxHeight: 350,
       xFmt: (v) => `${v}°`, yFmt: (v) => (kwh ? `${v}` : `${v}h`), layers, points,
     });
     const perHdd = kwh ? a.stats?.energy_per_hdd : a.stats?.burn_per_hdd;
@@ -964,14 +1012,14 @@ class BoilerScopeCard extends HTMLElement {
         ? `<span data-ent="${esc(a.entities?.energy_per_hdd || "")}"><b>${fmt(perHdd, 1)}</b> ${esc(t.kwh_hdd)}</span>`
         : `<span data-ent="${esc(a.entities?.burn_per_hdd || "")}"><b>${fmt(perHdd * 60, 0)}</b> ${esc(t.per_hdd)}</span>`) : ""}
       ${reg ? `<span class="muted">R² ${fmt(reg.r2, 2)} · n=${reg.n}</span>` : ""}</div>`;
-    return `${head}${plot}${foot}`;
+    return `${plot}${foot}`;
   }
 }
 
 const STYLE = `
-  :host { --bm-burn: var(--state-climate-heat-color, #ff8100); --bm-short: var(--error-color, #db4437);
+  :host { display: block; min-width: 0; --bm-burn: var(--state-climate-heat-color, #ff8100); --bm-short: var(--error-color, #db4437);
           --bm-good: var(--success-color, #43a047); --bm-warn: var(--warning-color, #ffa600); }
-  ha-card { overflow: hidden; position: relative; }
+  ha-card { overflow: hidden; position: relative; container-type: inline-size; }
   .tip { display: none; position: absolute; z-index: 5; pointer-events: none; min-width: 150px; max-width: 240px;
          padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.5;
          background: var(--primary-text-color); color: var(--card-background-color, #fff);
@@ -981,22 +1029,26 @@ const STYLE = `
   .tip div span:first-child { opacity: .75; }
   .tip hr { border: 0; border-top: 1px solid currentColor; opacity: .25; margin: 6px 0; }
   .tip .more { opacity: .75; font-style: italic; justify-content: flex-start; }
-  .plot { position: relative; }
-  .plot { touch-action: pan-y; }
+  .plot { position: relative; min-width: 0; touch-action: pan-y; border-radius: 14px;
+          box-shadow: inset 0 0 0 1px var(--divider-color);
+          background: color-mix(in srgb, var(--secondary-background-color) 46%, transparent); }
+  .plot-head { display: flex; align-items: center; justify-content: space-between;
+               gap: 8px; padding: 12px 14px 0; }
+  .plot-title { font-size: 14px; font-weight: 600; min-width: 0; }
   .plot.zoomed { touch-action: none; }
   .plot svg { cursor: crosshair; user-select: none; -webkit-user-select: none; }
   .plot svg.zoomed { cursor: grab; }
   .hl { fill: none; stroke: var(--primary-text-color); stroke-width: 1.6; pointer-events: none; }
   .sel { fill: color-mix(in srgb, var(--primary-color) 15%, transparent); stroke: var(--primary-color); stroke-width: 1; stroke-dasharray: 3 2; pointer-events: none; }
-  .zbtns { position: absolute; top: 2px; right: 2px; display: flex; gap: 4px; }
-  .zbtns button { width: 26px; height: 26px; border-radius: 6px; border: 1px solid var(--divider-color);
-                  background: var(--card-background-color); color: var(--primary-text-color); font: 15px/1 inherit;
-                  cursor: pointer; padding: 0; opacity: .85; }
+  .zbtns { display: flex; flex: none; gap: 4px; }
+  .zbtns button { width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--divider-color);
+                  background: var(--card-background-color); color: var(--primary-text-color);
+                  font: inherit; font-size: 17px; line-height: 1; cursor: pointer; padding: 0; opacity: .85; }
   .zbtns button:hover { opacity: 1; border-color: var(--primary-color); }
   .zbtns button:disabled { opacity: .35; cursor: default; }
   [data-tip] { cursor: pointer; }
   .bar:hover .bf { opacity: 1; filter: brightness(1.08); }
-  .wrap { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .wrap { padding: clamp(14px, 3cqi, 24px); display: flex; flex-direction: column; gap: 14px; }
   .compact .wrap { padding: 12px; gap: 8px; }
   .empty { padding: 16px; color: var(--secondary-text-color); }
   .click { cursor: pointer; }
@@ -1020,22 +1072,52 @@ const STYLE = `
   .alert { display: flex; align-items: center; gap: 6px; font-size: 13px; padding: 4px 10px 4px 6px; border-radius: 14px;
            background: color-mix(in srgb, var(--bm-short) 14%, transparent); color: var(--bm-short); }
   .alert ha-icon { --mdc-icon-size: 18px; }
-  .temps { display: grid; gap: 6px; grid-template-columns: repeat(auto-fit, minmax(62px, 1fr)); }
-  .temps.many { grid-template-columns: repeat(4, 1fr); }
-  @container (max-width: 340px) { .temps.many { grid-template-columns: repeat(3, 1fr); } }
-  .temp em { font-style: normal; font-size: 10px; color: var(--secondary-text-color); margin-top: -2px; }
-  .temp { padding: 6px 8px; border-radius: 10px; background: var(--secondary-background-color);
-          display: flex; flex-direction: column; }
-  .temp span { font-size: 11px; color: var(--secondary-text-color); text-transform: uppercase; letter-spacing: .04em; }
-  .temp b { font-size: 18px; font-weight: 500; font-variant-numeric: tabular-nums; }
-  .temp small, .tv small, .mini small { font-size: .6em; font-weight: 400; margin-left: 2px; color: var(--secondary-text-color); }
-  .temp.bad b { color: var(--bm-short); } .temp.good b { color: var(--bm-good); }
-  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-  @container (max-width: 360px) { .grid { grid-template-columns: repeat(2, 1fr); } }
-  ha-card { container-type: inline-size; }
-  .tile { padding: 8px; border-radius: 10px; border: 1px solid var(--divider-color); }
-  .tv { font-size: 20px; font-weight: 500; font-variant-numeric: tabular-nums; line-height: 1.2; }
-  .tl { font-size: 11px; color: var(--secondary-text-color); margin-top: 2px; }
+  .temps, .pills { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 136px), 1fr)); }
+  .temp, .pill {
+    --metric-color: var(--secondary-text-color);
+    display: flex; align-items: center; gap: 9px; min-width: 0; padding: 9px 10px;
+    font: inherit; text-align: start; color: var(--primary-text-color);
+    background: color-mix(in srgb, var(--secondary-background-color) 83%, transparent);
+    border: 1px solid var(--divider-color); border-radius: 13px;
+  }
+  .temp { min-height: 66px; }
+  .pill { min-height: 46px; border-radius: 999px; gap: 6px; padding: 5px 8px 5px 5px; }
+  .pill .metric-label { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .temp.click:hover, .pill.click:hover {
+    border-color: color-mix(in srgb, var(--metric-color) 65%, var(--divider-color));
+    background: color-mix(in srgb, var(--metric-color) 9%, var(--secondary-background-color));
+  }
+  .temp:focus-visible, .pill:focus-visible, .zbtns button:focus-visible {
+    outline: 2px solid var(--primary-color); outline-offset: 1px;
+  }
+  .metric-icon { display: grid; place-items: center; flex: none; width: 32px; height: 32px;
+                 border-radius: 9px; color: var(--metric-color);
+                 background: color-mix(in srgb, var(--metric-color) 16%, transparent); }
+  .pill .metric-icon { border-radius: 50%; }
+  .metric-icon ha-icon { --mdc-icon-size: 18px; }
+  .metric-copy { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+  .metric-label { font-size: 12px; color: var(--secondary-text-color); line-height: 1.2; overflow-wrap: anywhere; }
+  .metric-sub { font-size: 10px; color: var(--secondary-text-color); line-height: 1.2; }
+  .temp strong, .pill strong { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+  .temp strong { font-size: clamp(16px, 3.4cqi, 22px); line-height: 1.15; }
+  .pill strong { margin-inline-start: auto; font-size: 14px; }
+  .temp small, .tv small, .mini small { font-size: .65em; font-weight: 400; margin-inline-start: 3px; color: var(--secondary-text-color); }
+  .temp.flow { --metric-color: var(--bm-burn); }
+  .temp.target { --metric-color: var(--secondary-text-color); }
+  .temp.return, .temp.outdoor { --metric-color: var(--primary-color); }
+  .temp.delta { --metric-color: var(--info-color, #039be5); }
+  .pill.good { --metric-color: var(--bm-good); }
+  .pill.warn { --metric-color: var(--bm-warn); }
+  .pill.bad, .temp.bad { --metric-color: var(--bm-short); }
+  .pill.good strong, .pill.warn strong, .pill.bad strong, .temp.bad strong { color: var(--metric-color); }
+  .metrics { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+  @container (min-width: 680px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 82px), 1fr)); gap: 7px; }
+  @container (max-width: 420px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .tile { min-width: 0; padding: 10px; border-radius: 11px; border: 1px solid var(--divider-color);
+          background: color-mix(in srgb, var(--secondary-background-color) 50%, transparent); }
+  .tv { font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; overflow-wrap: anywhere; }
+  .tl { font-size: 11px; color: var(--secondary-text-color); margin-top: 3px; overflow-wrap: anywhere; }
   .tile.warn .tv, .mini.warn b { color: var(--bm-warn); }
   .tile.bad .tv, .mini.bad b { color: var(--bm-short); }
   .tile.good .tv, .mini.good b { color: var(--bm-good); }
@@ -1061,7 +1143,7 @@ const STYLE = `
   .seg.live { animation: pulse 2s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .55; } }
   .tick { stroke: var(--card-background-color, #fff); stroke-width: 2; vector-effect: non-scaling-stroke; }
-  .bars { display: flex; gap: 3px; align-items: stretch; height: 110px; }
+  .bars { display: flex; gap: 5px; align-items: stretch; height: clamp(140px, 27cqi, 225px); }
   .bar { flex: 1; display: flex; flex-direction: column; align-items: center; min-width: 0; }
   .bv { font-size: 9px; color: var(--secondary-text-color); height: 12px; }
   @container (max-width: 400px) { .bv { visibility: hidden; } }
@@ -1075,7 +1157,7 @@ const STYLE = `
   .reg { stroke: var(--primary-color); stroke-width: 2; stroke-dasharray: 5 4; }
   .bpl { stroke: var(--bm-good); stroke-width: 1.5; }
   .ax { stroke: var(--divider-color); } .grd { stroke: var(--divider-color); opacity: .5; }
-  .axl { font-size: 10px; fill: var(--secondary-text-color); }
+  .axl { font-size: 12px; fill: var(--secondary-text-color); }
   .hdot { fill: none; stroke: var(--primary-color); stroke-width: 1.6; }
   .legend { display: flex; gap: 14px; font-size: 11px; color: var(--secondary-text-color); margin-top: -4px; }
   .legend span { display: inline-flex; align-items: center; gap: 5px; }
@@ -1094,25 +1176,11 @@ const STYLE = `
   .tab.on { background: var(--card-background-color); color: var(--primary-text-color); font-weight: 500;
             box-shadow: 0 1px 3px rgba(0,0,0,.15); }
   .pane { display: flex; flex-direction: column; gap: 12px; }
-  .pills { display: grid; gap: 6px; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
-  .pill { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 10px; font-size: 13px;
-          background: var(--secondary-background-color); }
-  .pill ha-icon { --mdc-icon-size: 18px; flex: none; }
-  .pill span { color: var(--secondary-text-color); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .pill b { font-weight: 500; white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .pill.good ha-icon, .pill.good b { color: var(--bm-good); }
-  .pill.warn ha-icon, .pill.warn b { color: var(--bm-warn); }
-  .pill.bad { background: color-mix(in srgb, var(--bm-short) 12%, transparent); }
-  .pill.bad ha-icon, .pill.bad b { color: var(--bm-short); }
-  .pill.none ha-icon { color: var(--secondary-text-color); }
-  .pane .temps { grid-template-columns: repeat(3, 1fr); }
-  @container (min-width: 520px) { .pane .temps { grid-template-columns: repeat(6, 1fr); } }
-  .grp .grid { grid-template-columns: repeat(auto-fill, minmax(88px, 1fr)); }
   .grp { display: flex; flex-direction: column; gap: 4px; }
   .gl { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--secondary-text-color); }
   .tdem { fill: color-mix(in srgb, var(--bm-burn) 9%, transparent); }
   .tburn { fill: color-mix(in srgb, var(--bm-burn) 14%, transparent); }
-  .lflow, .lret { fill: none; stroke-width: 1.6; stroke-linejoin: round; }
+  .lflow, .lret { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .lflow { stroke: var(--bm-burn); } .lret { stroke: var(--primary-color); }
   .ltgt { fill: none; stroke: var(--secondary-text-color); stroke-width: 1.2; stroke-dasharray: 4 3; }
   .cur { stroke: var(--primary-text-color); stroke-width: 1; opacity: .5; pointer-events: none; }
