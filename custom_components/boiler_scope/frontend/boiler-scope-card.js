@@ -11,7 +11,7 @@
  *   show_correlation: true
  *   show_curve: true      # heating curve / fixed flow chart (needs a flow setpoint sensor)
  */
-const CARD_VERSION = "1.0.4";
+const CARD_VERSION = "1.0.5";
 
 const I18N = {
   en: {
@@ -724,73 +724,107 @@ class BoilerScopeCard extends HTMLElement {
     return `${health}${tempsHtml}${chart}<div class="metrics">${tiles}</div>`;
   }
 
-  // Flow / return / target temperatures for the last 24 h, from the recorder.
+  // Keep Recorder timestamps and source values. Non-numeric states break the trace.
+  _temperatureSample(state, unit) {
+    const ts = state.lu ?? state.lc ?? Date.parse(state.last_updated || state.last_changed) / 1000;
+    const raw = state.s ?? state.state ?? "";
+    const value = String(raw).trim() ? Number(raw) : NaN;
+    const celsius = /F$/i.test(unit || "") ? (value - 32) * 5 / 9 : unit === "K" ? value - 273.15 : value;
+    return [ts, Number.isFinite(celsius) ? celsius : null, raw];
+  }
+
   _fetchHistory(a) {
     const src = a.sources || {};
-    const ids = [src.flow, src.return, src.setpoint].filter(Boolean);
-    if (!ids.length || !this._hass?.callWS) return;
-    const key = ids.join();
-    const now = Date.now();
-    if (this._histBusy || (this._hist && this._hist.key === key && now - this._hist.at < 5 * 60000)) return;
-    this._histBusy = true;
     const units = a.source_units || {};
-    const toC = (v, u) => (/F$/i.test(u || "") ? (v - 32) * 5 / 9 : u === "K" ? v - 273.15 : v);
-    const conv = (res, id, u) => (id ? (res?.[id] || []) : [])
-      .map((e) => [e.lu ?? e.lc ?? Date.parse(e.last_updated || e.last_changed) / 1000, toC(parseFloat(e.s ?? e.state), u)])
-      .filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]));
+    const ids = [src.flow, src.return, src.setpoint].filter(Boolean);
+    if (!ids.length || !this._hass?.callWS) return undefined;
+    const key = JSON.stringify([src.flow, src.return, src.setpoint, units.flow, units.return, units.setpoint]);
+    const now = Date.now();
+    const cached = this._hist?.key === key ? this._hist : undefined;
+    if (this._histBusy || (cached && now - cached.at < 5 * 60000)) return cached;
+
+    this._histBusy = true;
+    const samples = (res, id, unit) => (res?.[id] || [])
+      .map((state) => this._temperatureSample(state, unit))
+      .filter(([ts]) => Number.isFinite(ts));
     this._hass.callWS({
       type: "history/history_during_period",
       start_time: new Date(now - 24 * 3600 * 1000).toISOString(),
-      entity_ids: ids, minimal_response: true, no_attributes: true, significant_changes_only: false,
+      entity_ids: ids, minimal_response: false, no_attributes: true, significant_changes_only: false,
     }).then((res) => {
-      this._hist = { at: now, key, flow: conv(res, src.flow, units.flow), ret: conv(res, src.return, units.return), tgt: conv(res, src.setpoint, units.setpoint) };
+      this._hist = {
+        at: now, key,
+        flow: samples(res, src.flow, units.flow),
+        ret: samples(res, src.return, units.return),
+        tgt: samples(res, src.setpoint, units.setpoint),
+      };
     }).catch(() => {
-      this._hist = { at: now, key, flow: [], ret: [], tgt: [] };
+      this._hist = cached ? { ...cached, at: now } : { at: now, key, flow: [], ret: [], tgt: [] };
     }).finally(() => {
       this._histBusy = false;
       if (this._tab === "now" || this._config.tabs === false) this._render();
     });
+    return cached;
   }
 
   _tl24(a) {
     const t = this._t;
-    this._fetchHistory(a);
+    const history = this._fetchHistory(a);
     const now = Date.now() / 1000, t0 = now - 24 * 3600;
-    const H = this._hist || { flow: [], ret: [], tgt: [] };
-    const live = (arr, v) => (v == null ? arr : [...arr, [now, v]]);
-    const flow = live(H.flow, a.flow), ret = live(H.ret, a.return);
+    const src = a.sources || {};
+    const units = a.source_units || {};
+    const withLive = (samples = [], id, unit) => {
+      const state = this._hass?.states?.[id];
+      if (!state) return samples;
+      const [ts, value, raw] = this._temperatureSample(state, unit);
+      if (!Number.isFinite(ts) || ts > now || ts <= (samples.at(-1)?.[0] ?? -Infinity)) return samples;
+      return [...samples, [samples.length ? ts : now, value, raw]];
+    };
+    const flow = withLive(history?.flow, src.flow, units.flow);
+    const ret = withLive(history?.ret, src.return, units.return);
+    const tgt = withLive(history?.tgt, src.setpoint, units.setpoint);
     const segs = (a.timeline || []).map(([st, en, sh, inf]) => ({ s: st, e: en ?? now, sh, inf, live: en == null }));
     const dems = (a.demand_timeline || []).map(([st, en]) => ({ s: st, e: en ?? now }));
-    // the boiler reports a meaningless target while idle: keep it only while heating
-    const active = dems.length ? dems : segs;
-    const inAct = (ts) => active.some((x) => ts >= x.s && ts <= x.e);
-    const tgt = live(H.tgt, a.flow_target).filter(([ts, v]) => v >= 10 && v < 90 && inAct(ts));
-    const vals = [...flow, ...ret, ...tgt].filter(([ts]) => ts >= t0).map((p) => p[1]);
-    let y0 = vals.length ? Math.floor((Math.min(...vals) - 3) / 5) * 5 : 20;
-    let y1 = vals.length ? Math.ceil((Math.max(...vals) + 3) / 5) * 5 : 60;
-    if (y1 - y0 < 20) y1 = y0 + 20;
-    const at = (arr, ts) => { let v = null; for (const p of arr) { if (p[0] > ts) break; v = p[1]; } return v; };
-    const line = (arr, X, Y, d, cls) => {
-      const pts = arr.filter(([ts], i) => ts >= d.x0 - 1800 && ts <= d.x1 + 1800 || (arr[i + 1] && arr[i + 1][0] >= d.x0));
-      if (pts.length < 2) return "";
-      return `<polyline class="${cls}" points="${pts.map(([ts, v]) => `${X(ts).toFixed(1)},${Y(v).toFixed(1)}`).join(" ")}"/>`;
+
+    const firstVisible = (samples, from) => Math.max(0, samples.findLastIndex(([ts]) => ts <= from));
+    let low = Infinity, high = -Infinity;
+    for (const samples of [flow, ret, tgt]) {
+      for (let i = firstVisible(samples, t0); i < samples.length && samples[i][0] <= now; i++) {
+        const value = samples[i][1];
+        if (value == null) continue;
+        low = Math.min(low, value);
+        high = Math.max(high, value);
+      }
+    }
+    const y0 = low === Infinity ? 20 : Math.floor((low - 3) / 5) * 5;
+    const y1 = high === -Infinity ? 60 : Math.max(y0 + 20, Math.ceil((high + 3) / 5) * 5);
+
+    // A reading holds until the next recorded state, including unavailable states.
+    const trace = (samples, X, Y, d, cls) => {
+      let path = "", connected = false;
+      let dot = "";
+      for (let i = firstVisible(samples, d.x0); i < samples.length && samples[i][0] <= d.x1; i++) {
+        const [ts, value] = samples[i];
+        if (value == null) {
+          connected = false;
+          continue;
+        }
+        const start = Math.max(ts, d.x0);
+        const end = Math.min(samples[i + 1]?.[0] ?? d.x1, d.x1);
+        const x = X(start).toFixed(1), y = Y(value).toFixed(1);
+        if (start === end && !connected) {
+          dot = `<circle class="${cls} sample" cx="${x}" cy="${y}" r="1.5"/>`;
+          continue;
+        }
+        path += (connected ? `V${y}` : `M${x},${y}`) + `H${X(end).toFixed(1)}`;
+        connected = true;
+      }
+      return (path ? `<path class="${cls}" d="${path}"/>` : "") + dot;
     };
-    const step = (X, Y, d) => active.map((iv) => {
-      const inside = tgt.filter(([ts]) => ts >= iv.s && ts <= iv.e);
-      if (!inside.length || iv.e < d.x0 || iv.s > d.x1) return "";
-      let path = "", prev = null;
-      inside.forEach(([ts, v]) => {
-        const x = X(Math.max(ts, iv.s));
-        path += prev == null ? `M${x.toFixed(1)},${Y(v).toFixed(1)}` : ` H${x.toFixed(1)} V${Y(v).toFixed(1)}`;
-        prev = v;
-      });
-      path += ` H${X(iv.e).toFixed(1)}`;
-      return `<path class="ltgt" d="${path}"/>`;
-    }).join("");
     const layers = (X, Y, d) => {
       const top = Y(d.y1), bot = Y(d.y0);
       let out = dems.map((x) => `<rect x="${X(x.s).toFixed(1)}" y="${top}" width="${Math.max(1, X(x.e) - X(x.s)).toFixed(1)}" height="${bot - top}" class="tdem"/>`).join("");
-      out += step(X, Y, d) + line(ret, X, Y, d, "lret") + line(flow, X, Y, d, "lflow");
+      out += trace(tgt, X, Y, d, "ltgt") + trace(ret, X, Y, d, "lret") + trace(flow, X, Y, d, "lflow");
       out += segs.map((x) => `<rect x="${X(x.s).toFixed(1)}" y="${bot - 7}" width="${Math.max(1.2, X(x.e) - X(x.s)).toFixed(1)}" height="6" rx="1" class="seg${x.sh ? " short" : ""}${x.inf ? " inf" : ""}${x.live ? " live" : ""}"/>`).join("");
       return out;
     };
@@ -807,11 +841,14 @@ class BoilerScopeCard extends HTMLElement {
     const hover = (ts) => {
       const inSeg = segs.find((x) => ts >= x.s && ts <= x.e);
       const inDem = dems.find((x) => ts >= x.s && ts <= x.e);
-      const f = at(flow, ts), r = at(ret, ts), g = inAct(ts) ? at(tgt, ts) : null;
+      const reading = (samples, unit) => {
+        const sample = samples.findLast(([time]) => time <= ts);
+        return sample?.[1] != null ? `${esc(sample[2])} ${esc(unit || "°C")}` : null;
+      };
       return tipHtml(esc(this._fmtTs(ts, false)), [
-        [t.flow, f != null ? `${fmt(f, 1)} °C` : null],
-        [t.ret, r != null ? `${fmt(r, 1)} °C` : null],
-        [t.target, g != null ? `${fmt(g, 0)} °C` : null],
+        [t.flow, reading(flow, units.flow)],
+        [t.ret, reading(ret, units.return)],
+        [t.target, reading(tgt, units.setpoint)],
         [t.st_label, inSeg ? `🔥 ${t.st_burn}${inSeg.sh ? ` · ${t.tt_short}` : ""}` : inDem ? t.st_dem : t.st_idle],
         inSeg ? [t.tt_burn, durText((inSeg.e - inSeg.s) / 60)] : null,
       ]);
@@ -821,14 +858,14 @@ class BoilerScopeCard extends HTMLElement {
       minHeight: 252, maxHeight: 410, xOnly: true, minW: 900, xGrid: true,
       xTicks, yFmt: (v) => `${v}°`, layers, points: [], hover,
     });
-    const hasT = a.sources?.flow || a.sources?.return;
+    const hasT = src.flow || src.return || src.setpoint;
     const legend = `<div class="legend wrapl">
       ${a.sources?.flow ? `<span><i class="lc flow"></i>${esc(t.l_flow)}</span>` : ""}
       ${a.sources?.return ? `<span><i class="lc ret"></i>${esc(t.l_ret)}</span>` : ""}
       ${a.sources?.setpoint ? `<span><i class="lc tgt"></i>${esc(t.l_tgt)}</span>` : ""}
       <span><i class="lb burn"></i>${esc(t.l_flame)}</span>
       ${dems.length ? `<span><i class="lb dem"></i>${esc(t.l_dem)}</span>` : ""}</div>`;
-    const note = hasT && !this._hist ? `<div class="muted small">${esc(t.no_hist)}</div>` : "";
+    const note = hasT && !history ? `<div class="muted small">${esc(t.no_hist)}</div>` : "";
     return `${plot}${legend}${note}`;
   }
 
@@ -1183,6 +1220,7 @@ const STYLE = `
   .lflow, .lret { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .lflow { stroke: var(--bm-burn); } .lret { stroke: var(--primary-color); }
   .ltgt { fill: none; stroke: var(--secondary-text-color); stroke-width: 1.2; stroke-dasharray: 4 3; }
+  .sample { stroke-dasharray: none; stroke-width: 1.5; }
   .cur { stroke: var(--primary-text-color); stroke-width: 1; opacity: .5; pointer-events: none; }
   .legend.wrapl { flex-wrap: wrap; gap: 4px 12px; }
   .lc { width: 14px; height: 0; border-top: 2px solid; display: inline-block; }

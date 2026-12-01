@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "boiler_scope"
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 
 # Config (entities) — set in config flow
 CONF_NAME = "name"
