@@ -1,0 +1,1273 @@
+"""Core monitoring logic for Boiler Scope.
+
+Everything stateful lives here. Entities are thin views over this object.
+State (cycles + hourly buckets) is persisted with Home Assistant's Store,
+so statistics and short-cycle detection survive restarts.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime, timedelta
+import logging
+import math
+from statistics import median
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_interval,
+)
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util, slugify
+
+from .const import (
+    CONF_BURNER,
+    CONF_BURNER_ON_STATE,
+    CONF_DHW,
+    CONF_FLAME,
+    CONF_GAS,
+    CONF_MODULATION,
+    CONF_POWER_MAX,
+    CONF_POWER_MIN,
+    CONF_STARTS,
+    CONF_THERMOREG_STATE,
+    MOD_LOW_PCT,
+    STATUS_DHW,
+    CONF_FLOW_SETPOINT,
+    CONF_FLOW_TEMP,
+    CONF_MIN_BURN_SECONDS,
+    CONF_NAME,
+    CONF_NOTIFY_SERVICE,
+    CONF_OUTDOOR_TEMP,
+    CONF_RETURN_HOT_MINUTES,
+    CONF_RETURN_TEMP,
+    CONF_RETURN_THRESHOLD,
+    CONF_SEASON_ENTITY,
+    CONF_SEASON_STATE,
+    CONF_SHORT_CYCLE_MIN,
+    CONF_TARGET_ONLY_BURNING,
+    CONF_THERMOREG,
+    CYCLE_RETENTION_HOURS,
+    DAILY_RETENTION_DAYS,
+    DEFAULT_BURNER_ON_STATE,
+    DEFAULT_MIN_BURN_SECONDS,
+    DEFAULT_NOTIFY_SERVICE,
+    DEFAULT_RETURN_HOT_MINUTES,
+    DEFAULT_RETURN_THRESHOLD,
+    DEFAULT_SEASON_STATE,
+    DEFAULT_SHORT_CYCLE_MIN,
+    DEFAULT_TARGET_ONLY_BURNING,
+    DOMAIN,
+    EVENT_CONDENSATION_LOST,
+    EVENT_CYCLE_END,
+    EVENT_REGULATION,
+    MODE_CURVE,
+    MODE_FIXED,
+    EVENT_SHORT_CYCLE,
+    FLAME_INFER_GUARD_S,
+    FLAME_NA_FALLBACK_S,
+    FLAME_INFER_RISE,
+    FLAME_INFER_S,
+    MAX_NA_S_PER_HOUR,
+    MIN_VALID_FLOW_TARGET,
+    SAMPLE_INTERVAL_SECONDS,
+    SIGNAL_UPDATE,
+    STATUS_DEMAND,
+    STATUS_HEATING,
+    STATUS_IDLE,
+    STATUS_OFF_SEASON,
+    STATUS_UNAVAILABLE,
+    STORAGE_VERSION,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+FLOW_SETTLE_S = 300  # ignore the first minutes of a burn for flow-vs-target
+CURVE_HOURS = 7 * 24
+HDD_BASE = 18.0  # °C, base temperature for heating degree-days
+# The balance point is only shown when the line really says something:
+BP_MIN_DAYS = 4  # complete days in the fit
+BP_MIN_BURN_DAYS = 3  # of which days with at least BP_MIN_BURN_H of burn
+BP_MIN_BURN_H = 0.25
+BP_MIN_R2 = 0.3
+BP_RANGE = (0.0, 25.0)  # °C; anything outside is an artefact of a flat line
+ALERT_THROTTLE_S = 3600
+SAVE_DELAY_S = 600
+BAD_STATES = (STATE_UNAVAILABLE, STATE_UNKNOWN, None, "", "none")
+
+
+def _f(value: Any) -> float | None:
+    """Float or None."""
+    if value in BAD_STATES:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+
+
+def _to_celsius(v: float | None, unit: str | None) -> float | None:
+    if v is None or not unit:
+        return v
+    u = unit.strip().upper().replace("º", "°")
+    if u in ("°F", "F"):
+        return (v - 32) * 5 / 9
+    if u in ("K",):
+        return v - 273.15
+    return v
+
+
+def _compact(obj: Any, drop_zero: bool = False) -> Any:
+    """Smaller store file: floats rounded; with drop_zero, zero counters left out
+    (only for hour buckets, which are merged with an empty bucket on load)."""
+    if isinstance(obj, dict):
+        return {
+            k: _compact(v)
+            for k, v in obj.items()
+            if not (drop_zero and isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0)
+        }
+    if isinstance(obj, list):
+        return [_compact(v) for v in obj]
+    if isinstance(obj, float):
+        return round(obj, 2)
+    return obj
+
+
+def _r(value: float | None, nd: int = 1) -> float | None:
+    return None if value is None else round(value, nd)
+
+
+def _hour_key(ts: float) -> int:
+    return int(ts // 3600 * 3600)
+
+
+def _new_bucket() -> dict[str, float]:
+    return {
+        "burn_s": 0.0,  # seconds burner on
+        "dem_s": 0.0,  # seconds with heat demand (relay on), sampled
+        "na_s": 0.0,  # seconds with the burner entity unavailable/unknown
+        "cycles": 0,  # completed cycles (attributed to start hour)
+        "short": 0,  # short cycles
+        "cond_s": 0.0,  # sampled seconds burning with return <= threshold
+        "smp_s": 0.0,  # sampled seconds burning with a valid return reading
+        "out_sum": 0.0,
+        "out_n": 0,
+        "dt_sum": 0.0,  # flow-return while burning
+        "dt_n": 0,
+        "tgt_sum": 0.0,  # flow target (setpoint); only while burning unless the option is off
+        "tgt_n": 0,
+        "th_n": 0,  # of those, samples with thermoregulation ON
+        "fl_sum": 0.0,  # actual flow while burning (after settle time)
+        "fl_n": 0,
+        "dev_sum": 0.0,  # flow - target while burning (after settle time)
+        "dev_n": 0,
+        "kwh": 0.0,  # heat produced while burning (modulation x power)
+        "mod_sum": 0.0,  # modulation % while burning
+        "mod_n": 0,
+        "mod_low_n": 0,  # of those, samples at or below MOD_LOW_PCT
+        "cnt": 0,  # ignitions counted by the boiler's own counter
+        "gas": 0.0,  # gas used (unit of the gas entity)
+    }
+
+
+def _add(b: dict[str, float], key: str, val: float) -> None:
+    b[key] = b.get(key, 0) + val
+
+
+def _na_hour(b: dict[str, float]) -> bool:
+    """Burner state unknown for too much of this hour to trust its numbers."""
+    return b.get("na_s", 0) > MAX_NA_S_PER_HOUR
+
+
+class BoilerScope:
+    """Tracks burner cycles and derived statistics for one boiler."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        self._store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
+        self._unsubs: list[CALLBACK_TYPE] = []
+        self._infer_unsub: CALLBACK_TYPE | None = None
+        self._prev_flow: float | None = None
+        self._flame_na_since: float | None = None
+        self.dhw_active = False
+        self._dhw_ended: float | None = None
+        # last readings of the boiler counters (gas meter, ignitions)
+        self.counters: dict[str, float] = {}
+
+        self.cycles: list[dict[str, Any]] = []
+        self.hours: dict[int, dict[str, float]] = {}
+        self.last_alert: dict[str, float] = {}
+
+        self._last_tick: float = 0.0
+        self._burn_accounted_until: float | None = None
+        self._return_hot_since: float | None = None
+
+        # Flags / last results
+        self.condensation_lost = False
+        self.season_active = True
+        self.burner_on = False  # flame (or the burner entity when no flame entity is set)
+        self.demand_on = False  # heat demand: the burner entity
+        self.burner_available = True
+        # Heat-demand periods [start, end] (same as the cycles without a flame entity)
+        self.demands: list[dict[str, Any]] = []
+        self._last_mode: str | None = None
+        self._stats_cache: dict[str, Any] | None = None
+
+    # ------------------------------------------------------------------ config
+    @property
+    def cfg(self) -> dict[str, Any]:
+        return {**self.entry.data, **self.entry.options}
+
+    def _opt(self, key: str, default: Any) -> Any:
+        val = self.cfg.get(key)
+        return default if val in (None, "") else val
+
+    @property
+    def name(self) -> str:
+        return self.cfg.get(CONF_NAME, "Boiler")
+
+    @property
+    def has_flame(self) -> bool:
+        return bool(self.cfg.get(CONF_FLAME))
+
+    @property
+    def short_cycle_s(self) -> float:
+        return float(self._opt(CONF_SHORT_CYCLE_MIN, DEFAULT_SHORT_CYCLE_MIN)) * 60
+
+    @property
+    def return_threshold(self) -> float:
+        return float(self._opt(CONF_RETURN_THRESHOLD, DEFAULT_RETURN_THRESHOLD))
+
+    # --------------------------------------------------------------- lifecycle
+    async def async_start(self) -> None:
+        data = await self._store.async_load() or {}
+        self.cycles = data.get("cycles", [])
+        self.hours = {int(k): {**_new_bucket(), **v} for k, v in data.get("hours", {}).items()}
+        self.last_alert = data.get("last_alert", {})
+        self.demands = data.get("demands", [])
+        self.counters = data.get("counters", {})
+        last_saved = data.get("saved_at")
+
+        now = dt_util.utcnow().timestamp()
+        self._last_tick = now
+
+        # A cycle left open by a crash/restart: close it at the last save time.
+        if self.cycles and self.cycles[-1].get("end") is None:
+            c = self.cycles[-1]
+            c["end"] = max(c["start"], float(last_saved or c["start"]))
+            c["partial"] = True
+        if self.demands and self.demands[-1].get("end") is None:
+            d = self.demands[-1]
+            d["end"] = max(d["start"], float(last_saved or d["start"]))
+            d["partial"] = True
+
+        self._refresh_season()
+        self._refresh_burner(now, initial=True)
+
+        cfg = self.cfg
+        watched = [cfg[CONF_BURNER]]
+        if cfg.get(CONF_FLAME):
+            watched.append(cfg[CONF_FLAME])
+        if cfg.get(CONF_DHW):
+            watched.append(cfg[CONF_DHW])
+        if cfg.get(CONF_SEASON_ENTITY):
+            watched.append(cfg[CONF_SEASON_ENTITY])
+        self._unsubs.append(
+            async_track_state_change_event(self.hass, watched, self._on_state_event)
+        )
+        regulation = [e for e in (cfg.get(CONF_THERMOREG), cfg.get(CONF_FLOW_SETPOINT)) if e]
+        if regulation:
+            self._last_mode = self.regulation_mode
+            self._unsubs.append(
+                async_track_state_change_event(self.hass, regulation, self._on_regulation_event)
+            )
+        if cfg.get(CONF_RETURN_TEMP):
+            self._unsubs.append(
+                async_track_state_change_event(
+                    self.hass, [cfg[CONF_RETURN_TEMP]], self._on_return_event
+                )
+            )
+        counters = [e for e in (cfg.get(CONF_STARTS), cfg.get(CONF_GAS)) if e]
+        if counters:
+            self._read_counters(now, init=True)
+            self._unsubs.append(
+                async_track_state_change_event(self.hass, counters, self._on_counter_event)
+            )
+        if cfg.get(CONF_FLAME) and cfg.get(CONF_FLOW_TEMP):
+            self._prev_flow = self.flow_temp()
+            self._unsubs.append(
+                async_track_state_change_event(
+                    self.hass, [cfg[CONF_FLOW_TEMP]], self._on_flow_event
+                )
+            )
+        self._unsubs.append(
+            async_track_time_interval(
+                self.hass, self._on_tick, timedelta(seconds=SAMPLE_INTERVAL_SECONDS)
+            )
+        )
+
+    async def async_stop(self) -> None:
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs.clear()
+        if self._infer_unsub:
+            self._infer_unsub()
+            self._infer_unsub = None
+        self._account_burn(dt_util.utcnow().timestamp())
+        await self._store.async_save(self._data_to_save())
+
+    def _data_to_save(self) -> dict[str, Any]:
+        return {
+            "cycles": [_compact(c) for c in self.cycles],
+            "hours": {str(k): _compact(v, drop_zero=True) for k, v in self.hours.items()},
+            "last_alert": self.last_alert,
+            "demands": self.demands,
+            "counters": self.counters,
+            "saved_at": dt_util.utcnow().timestamp(),
+        }
+
+    def _save(self) -> None:
+        # The store holds weeks of hourly data (~0.5 MB): writing it every
+        # minute wears SD cards. Every 10 min is enough; it is also written
+        # when Home Assistant stops, and a crash loses at most 10 min.
+        self._store.async_delay_save(self._data_to_save, SAVE_DELAY_S)
+
+    async def async_reset(self) -> None:
+        self.cycles = [c for c in self.cycles if c.get("end") is None]
+        self.demands = [d for d in self.demands if d.get("end") is None]
+        self.hours = {}
+        self.last_alert = {}
+        self.condensation_lost = False
+        await self._store.async_save(self._data_to_save())
+        self._notify_entities()
+
+    # ------------------------------------------------------------ state reads
+    def _state_val(self, entity_id: str | None) -> float | None:
+        if not entity_id:
+            return None
+        st = self.hass.states.get(entity_id)
+        return _f(st.state) if st else None
+
+    def _temp_val(self, entity_id: str | None) -> float | None:
+        """A temperature sensor in °C, whatever unit it reports."""
+        if not entity_id:
+            return None
+        st = self.hass.states.get(entity_id)
+        if st is None:
+            return None
+        return _to_celsius(_f(st.state), st.attributes.get("unit_of_measurement"))
+
+    def source_unit(self, key: str) -> str | None:
+        ent = self.cfg.get(key)
+        st = self.hass.states.get(ent) if ent else None
+        return st.attributes.get("unit_of_measurement") if st else None
+
+    def flow_temp(self) -> float | None:
+        return self._temp_val(self.cfg.get(CONF_FLOW_TEMP))
+
+    def return_temp(self) -> float | None:
+        return self._temp_val(self.cfg.get(CONF_RETURN_TEMP))
+
+    def outdoor_temp(self) -> float | None:
+        return self._temp_val(self.cfg.get(CONF_OUTDOOR_TEMP))
+
+    def flow_target(self) -> float | None:
+        return self._temp_val(self.cfg.get(CONF_FLOW_SETPOINT))
+
+    def modulation(self) -> float | None:
+        v = self._state_val(self.cfg.get(CONF_MODULATION))
+        return None if v is None else max(0.0, min(100.0, v))
+
+    @property
+    def has_power(self) -> bool:
+        return bool(self.cfg.get(CONF_MODULATION)) and _f(self.cfg.get(CONF_POWER_MAX)) not in (None, 0.0)
+
+    def heat_power(self) -> float | None:
+        """Heat output now in kW: modulation x maximum power, never below the minimum."""
+        if not self.has_power:
+            return None
+        if not self.burner_on:
+            return 0.0
+        mod = self.modulation()
+        if mod is None:
+            return None
+        pmax = float(self.cfg[CONF_POWER_MAX])
+        pmin = _f(self.cfg.get(CONF_POWER_MIN)) or 0.0
+        return max(pmin, pmax * mod / 100)
+
+    def _read_counters(self, now: float, init: bool = False) -> None:
+        """Add the increase of the boiler's counters to the current hour."""
+        for key, ent, field in (("starts", self.cfg.get(CONF_STARTS), "cnt"), ("gas", self.cfg.get(CONF_GAS), "gas")):
+            if not ent:
+                continue
+            v = self._state_val(ent)
+            if v is None:
+                continue
+            last = self.counters.get(key)
+            self.counters[key] = v
+            if init or last is None:
+                continue
+            delta = v - last
+            # a counter that went down was reset or replaced: start again from here
+            if delta > 0:
+                _add(self._bucket(now), field, delta)
+
+    @callback
+    def _on_counter_event(self, event: Event) -> None:
+        self._read_counters(dt_util.utcnow().timestamp())
+        self._notify_entities()
+
+    @property
+    def regulation_mode(self) -> str | None:
+        """weather_compensation / fixed, or None when not configured/unknown."""
+        ent = self.cfg.get(CONF_THERMOREG)
+        if not ent:
+            return None
+        st = self.hass.states.get(ent)
+        if st is None or st.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return self._last_mode
+        want = str(self._opt(CONF_THERMOREG_STATE, "on") or "on").strip().lower()
+        val = st.state.strip().lower()
+        on = val == want or (want == "on" and val in ("true", "1", "yes"))
+        return MODE_CURVE if on else MODE_FIXED
+
+    def delta_t(self) -> float | None:
+        f, r = self.flow_temp(), self.return_temp()
+        return None if f is None or r is None else f - r
+
+    def _is_burner_on(self, st: State | None) -> bool | None:
+        """True/False, or None when unavailable."""
+        if st is None or st.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        on_state = str(self._opt(CONF_BURNER_ON_STATE, DEFAULT_BURNER_ON_STATE)).strip()
+        if st.domain == "climate":
+            # Climate entities: look at hvac_action (e.g. "heating")
+            action = st.attributes.get("hvac_action")
+            target = on_state if on_state != "on" else "heating"
+            return str(action).lower() == target.lower()
+        if on_state[:1] in (">", "<"):
+            # numeric source, e.g. ">60" for a smart plug's power in W or ">0" for modulation
+            v, thr = _f(st.state), _f(on_state[1:].strip())
+            if v is None or thr is None:
+                return None
+            return v > thr if on_state[0] == ">" else v < thr
+        return st.state.lower() == on_state.lower()
+
+    def _refresh_season(self) -> None:
+        ent = self.cfg.get(CONF_SEASON_ENTITY)
+        if not ent:
+            self.season_active = True
+            return
+        st = self.hass.states.get(ent)
+        want = str(self._opt(CONF_SEASON_STATE, DEFAULT_SEASON_STATE)).strip().lower()
+        if st is None or st.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return  # keep last known value
+        if st.domain == "climate" and want in ("on", "heat"):
+            self.season_active = st.state in ("heat", "auto", "heat_cool")
+        else:
+            self.season_active = st.state.lower() == want
+
+    # --------------------------------------------------------------- handlers
+    @callback
+    def _on_state_event(self, event: Event) -> None:
+        now = dt_util.utcnow().timestamp()
+        if event.data["entity_id"] == self.cfg.get(CONF_SEASON_ENTITY):
+            was = self.season_active
+            self._refresh_season()
+            if was and not self.season_active:
+                # Season ended: close an open cycle silently.
+                self._close_season_cycle(now)
+                self._end_demand(now)
+            elif not was and self.season_active:
+                self._refresh_burner(now, initial=True)
+        else:
+            self._refresh_burner(now)
+        self._notify_entities()
+
+    @callback
+    def _on_return_event(self, event: Event) -> None:
+        now = dt_util.utcnow().timestamp()
+        self._check_return_hot(now)
+        self._notify_entities()
+
+    @callback
+    def _on_regulation_event(self, _event: Event) -> None:
+        mode = self.regulation_mode
+        if mode is not None and mode != self._last_mode:
+            self.hass.bus.async_fire(
+                EVENT_REGULATION,
+                {"entry_id": self.entry.entry_id, "name": self.name, "mode": mode, "target": self.flow_target()},
+            )
+            self._last_mode = mode
+        self._notify_entities()
+
+    @callback
+    def _on_tick(self, _now: datetime) -> None:
+        now = dt_util.utcnow().timestamp()
+        dt = min(now - self._last_tick, SAMPLE_INTERVAL_SECONDS * 2)
+        self._last_tick = now
+        if not self.burner_available:
+            _add(self._bucket(now), "na_s", dt)
+        if self.season_active and self.demand_on:
+            _add(self._bucket(now), "dem_s", dt)
+        if self._flame_na_since is not None and self.burner_available:
+            self._refresh_burner(now)  # fall back to the demand once the grace time is over
+        if self.season_active:
+            self._sample(now, dt)
+            self._account_burn(now)
+            self._check_return_hot(now)
+        self._prune(now)
+        self._save()
+        self._notify_entities()
+
+    # ----------------------------------------------------------- cycle logic
+    def _open_cycle(self) -> dict[str, Any] | None:
+        if self.cycles and self.cycles[-1].get("end") is None:
+            return self.cycles[-1]
+        return None
+
+    def _last_closed_cycle(self) -> dict[str, Any] | None:
+        for c in reversed(self.cycles):
+            if c.get("end") is not None:
+                return c
+        return None
+
+    def _flame_on(self) -> bool | None:
+        ent = self.cfg.get(CONF_FLAME)
+        st = self.hass.states.get(ent) if ent else None
+        if st is None or st.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        return st.state.lower() in ("on", "true", "1")
+
+    def _dhw_on(self) -> bool | None:
+        ent = self.cfg.get(CONF_DHW)
+        st = self.hass.states.get(ent) if ent else None
+        if st is None or st.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        return st.state.lower() in ("on", "true", "1", "heating", "dhw", "hot_water", "hot water")
+
+    def _refresh_burner(self, now: float, initial: bool = False) -> None:
+        st = self.hass.states.get(self.cfg[CONF_BURNER])
+        demand = self._is_burner_on(st)
+        was_available = self.burner_available
+        self.burner_available = demand is not None
+        if demand is None:
+            # We no longer know what the burner does: stop counting. A burn in
+            # progress ends here as partial, so only the observed part counts.
+            self.burner_on = False
+            self.demand_on = False
+            self._close_lost_cycle(now)
+            self._end_demand(now, lost=True)
+            return
+        on = demand
+        if self.has_flame:
+            # Flame without demand is domestic hot water: not heating.
+            # Flame entity unavailable (cloud outage): fall back to the demand.
+            flame = self._flame_on()
+            if flame is None:
+                # Unknown flame: no burn at first (the cloud integration is often
+                # still loading after a restart); the demand only after a while.
+                if self._flame_na_since is None:
+                    self._flame_na_since = now
+                flame = now - self._flame_na_since >= FLAME_NA_FALLBACK_S
+            else:
+                self._flame_na_since = None
+            on = demand and flame
+        dhw = self._dhw_on()
+        if dhw:
+            # Domestic hot water is not space heating: not a burn, not a cycle.
+            on = False
+        if self.dhw_active and not dhw:
+            self._dhw_ended = now
+        self.dhw_active = bool(dhw)
+        prev = self.burner_on
+        self.burner_on = on
+        self.demand_on = demand
+        if not self.season_active:
+            return
+        self._update_demand(now, demand, partial=initial or not was_available)
+        if on and self._open_cycle() is None:
+            # Coming back already on: the real start was not observed. Right
+            # after hot water the flame may simply have stayed on: not a new start.
+            after_dhw = self._dhw_ended is not None and now - self._dhw_ended < 60
+            self._start_cycle(now, partial=initial or not was_available or after_dhw)
+        elif not on and self._open_cycle() is not None and (prev or initial):
+            self._stop_cycle(now)
+
+    def _drop_cycle(self, cycle: dict[str, Any]) -> None:
+        """Remove a closed cycle and everything it added to the hourly buckets."""
+        self.cycles.remove(cycle)
+        b = self._bucket(cycle["start"])
+        b["cycles"] = max(0, b["cycles"] - 1)
+        if cycle.get("short"):
+            b["short"] = max(0, b["short"] - 1)
+        t, end = cycle["start"], cycle["end"]
+        while t < end:
+            nxt = min(end, _hour_key(t) + 3600)
+            bb = self._bucket(t)
+            bb["burn_s"] = max(0.0, bb["burn_s"] - (nxt - t))
+            t = nxt
+
+    def _start_cycle(self, now: float, partial: bool = False, inferred: bool = False) -> None:
+        last = self._last_closed_cycle()
+        if (
+            not inferred
+            and not partial
+            and last is not None
+            and last.get("inferred")
+            and now - last["end"] < FLAME_INFER_GUARD_S
+        ):
+            # The flame entity reports, late, the ignition already seen from
+            # the flow jump: one burn, not two (and not a short cycle).
+            self._drop_cycle(last)
+            now = last["start"]
+            last = self._last_closed_cycle()
+        # Off-time is measured from the *recorded* stop of the previous cycle
+        # (persisted), never from last_changed, so a restart cannot fake a
+        # short cycle. A cycle whose real start/stop was not observed
+        # (partial) is never used.
+        off_s: float | None = None
+        if not partial and last is not None and not last.get("partial"):
+            off_s = now - last["end"]
+
+        short = off_s is not None and off_s < self.short_cycle_s
+        cycle = {
+            "start": now,
+            "end": None,
+            "off_s": _r(off_s, 0),
+            "short": short,
+            "partial": partial,
+            "outdoor": _r(self.outdoor_temp()),
+            "ret_start": _r(self.return_temp()),
+        }
+        if inferred:
+            cycle["inferred"] = True
+        self.cycles.append(cycle)
+        self._burn_accounted_until = now
+        b = self._bucket(now)
+        b["cycles"] += 1
+        if short:
+            b["short"] += 1
+
+        if short:
+            self._alert_short_cycle(off_s or 0)
+
+        self._save()
+
+    def _stop_cycle(self, now: float) -> None:
+        cycle = self._open_cycle()
+        if cycle is None:
+            return
+        self._account_burn(now)
+        burn_s = now - cycle["start"]
+        min_burn = float(self._opt(CONF_MIN_BURN_SECONDS, DEFAULT_MIN_BURN_SECONDS))
+        cycle["end"] = now
+        self._burn_accounted_until = None
+        if burn_s <= 0 or burn_s < min_burn:
+            # Burner and hot-water entities can update a few seconds apart.
+            # Drop short observed burns even when their start was partial.
+            self._drop_cycle(cycle)
+            return
+        cycle["ret_end"] = _r(self.return_temp())
+        cycle["flow_end"] = _r(self.flow_temp())
+        self.hass.bus.async_fire(
+            EVENT_CYCLE_END,
+            {
+                "entry_id": self.entry.entry_id,
+                "name": self.name,
+                "burn_minutes": round(burn_s / 60, 1),
+                "off_minutes_before": _r((cycle.get("off_s") or 0) / 60)
+                if cycle.get("off_s") is not None
+                else None,
+                "short_cycle": cycle.get("short", False),
+                "outdoor": cycle.get("outdoor"),
+            },
+        )
+        self._save()
+
+    def _close_season_cycle(self, now: float) -> None:
+        cycle = self._open_cycle()
+        if cycle is not None:
+            self._account_burn(now)
+            cycle["end"] = now
+            self._burn_accounted_until = None
+
+    def _close_lost_cycle(self, now: float) -> None:
+        """Burner entity became unavailable mid-burn: close the cycle as partial."""
+        cycle = self._open_cycle()
+        if cycle is None:
+            return
+        self._account_burn(now)
+        cycle["end"] = now
+        # Partial: the real stop was not observed, so it is not used for the
+        # average burn time nor for the off-time of the next cycle.
+        cycle["partial"] = True
+        self._burn_accounted_until = None
+        self._save()
+
+    # ----------------------------------------------------------- heat demand
+    def _open_demand(self) -> dict[str, Any] | None:
+        if self.demands and self.demands[-1].get("end") is None:
+            return self.demands[-1]
+        return None
+
+    def _update_demand(self, now: float, demand: bool, partial: bool) -> None:
+        seg = self._open_demand()
+        if demand and seg is None:
+            self.demands.append({"start": now, "end": None, "partial": partial})
+        elif not demand and seg is not None:
+            self._end_demand(now)
+
+    def _end_demand(self, now: float, lost: bool = False) -> None:
+        seg = self._open_demand()
+        if seg is None:
+            return
+        min_burn = float(self._opt(CONF_MIN_BURN_SECONDS, DEFAULT_MIN_BURN_SECONDS))
+        if not lost and not seg.get("partial") and now - seg["start"] < min_burn:
+            self.demands.pop()  # relay glitch
+            return
+        seg["end"] = now
+        if lost:
+            seg["partial"] = True
+
+    def _burn_in_demand(self, start: float, end: float) -> tuple[float, int]:
+        """Flame seconds and ignitions inside the heat-demand periods (ignores
+        cycles recorded before a flame entity was set, i.e. relay time)."""
+        segs = [
+            (max(d["start"], start), min(d["end"] if d.get("end") is not None else end, end))
+            for d in self.demands
+        ]
+        segs = [(a, b) for a, b in segs if b > a]
+        secs, starts = 0.0, 0
+        for c in self.cycles:
+            c_end = c["end"] if c.get("end") is not None else end
+            for a, b in segs:
+                secs += max(0.0, min(c_end, b) - max(c["start"], a))
+                if a <= c["start"] < b and not c.get("partial"):
+                    starts += 1
+        return secs, starts
+
+    def _in_one_demand(self, start: float, end: float) -> bool:
+        now = dt_util.utcnow().timestamp()
+        return any(d["start"] <= start and end <= (d["end"] if d.get("end") is not None else now) for d in self.demands)
+
+    def _demand_seconds(self, start: float, end: float) -> float:
+        total = 0.0
+        for d in self.demands:
+            d_end = d["end"] if d.get("end") is not None else end
+            total += max(0.0, min(d_end, end) - max(d["start"], start))
+        return total
+
+    @callback
+    def _on_flow_event(self, event: Event) -> None:
+        """A flow jump with demand and no reported flame = an ignition the cloud missed."""
+        new = event.data.get("new_state")
+        val = _f(new.state) if new else None
+        prev = self._prev_flow
+        if val is not None:
+            self._prev_flow = val
+        if val is None or prev is None or val - prev < FLAME_INFER_RISE:
+            return
+        if self._infer_unsub is not None:
+            return
+        t_event = dt_util.utcnow().timestamp()
+        # Give the flame entity a moment: it often updates in the same poll.
+        self._infer_unsub = async_call_later(self.hass, 10, self._make_infer(t_event))
+
+    def _make_infer(self, t_event: float) -> Callable:
+        @callback
+        def _infer(_now: datetime) -> None:
+            self._infer_unsub = None
+            if not (self.season_active and self.demand_on and self.burner_available) or self.dhw_active:
+                return
+            if self.burner_on or self._open_cycle() is not None:
+                return
+            last = self._last_closed_cycle()
+            if last is not None and t_event - last["end"] < FLAME_INFER_GUARD_S:
+                return  # the jump belongs to the flame that was just reported
+            start = t_event - FLAME_INFER_S
+            seg = self._open_demand()
+            if seg is not None:
+                start = max(start, seg["start"])
+            if last is not None:
+                start = max(start, last["end"] + 1)
+            if t_event - start < 1:
+                return
+            self._start_cycle(start, inferred=True)
+            self._stop_cycle(t_event)
+            self._notify_entities()
+
+        return _infer
+
+    def _check_return_hot(self, now: float) -> None:
+        if not self.season_active:
+            return
+        ret = self.return_temp()
+        thr = self.return_threshold
+        if ret is None:
+            return
+        if ret > thr and self.burner_on:
+            if self._return_hot_since is None:
+                self._return_hot_since = now
+            dur = float(self._opt(CONF_RETURN_HOT_MINUTES, DEFAULT_RETURN_HOT_MINUTES)) * 60
+            if not self.condensation_lost and now - self._return_hot_since >= dur:
+                self.condensation_lost = True
+                self.hass.bus.async_fire(
+                    EVENT_CONDENSATION_LOST,
+                    {"entry_id": self.entry.entry_id, "name": self.name, "return": ret},
+                )
+                self._notify(
+                    "return_hot",
+                    f"⚠️ {self.name}: condensation lost",
+                    f"Return is {ret:.1f}°C, above {thr:.0f}°C for "
+                    f"{round((now - self._return_hot_since) / 60)} min. "
+                    "Curve may be too steep or flow restricted.",
+                )
+        elif ret < thr - 1 or not self.burner_on:
+            # 1°C hysteresis before clearing
+            self._return_hot_since = None
+            self.condensation_lost = False
+
+    def _alert_short_cycle(self, off_s: float) -> None:
+        now = dt_util.utcnow().timestamp()
+        self.hass.bus.async_fire(
+            EVENT_SHORT_CYCLE,
+            {"entry_id": self.entry.entry_id, "name": self.name, "off_minutes": round(off_s / 60, 1)},
+        )
+        n1h = sum(1 for c in self.cycles if c.get("short") and c["start"] >= now - 3600)
+        self._notify(
+            "short_cycle",
+            f"⚠️ {self.name}: short-cycling",
+            f"Burner restarted after only {off_s / 60:.1f} min off "
+            f"(threshold {self.short_cycle_s / 60:.0f} min). "
+            f"{n1h} short cycle(s) in the last hour.",
+        )
+
+    # ------------------------------------------------------- bucket helpers
+    def _bucket(self, ts: float) -> dict[str, float]:
+        key = _hour_key(ts)
+        if key not in self.hours:
+            self.hours[key] = _new_bucket()
+        return self.hours[key]
+
+    def _account_burn(self, now: float) -> None:
+        """Add burn time since last accounting, split across hour buckets."""
+        if self._burn_accounted_until is None or self._open_cycle() is None:
+            return
+        t = self._burn_accounted_until
+        while t < now:
+            nxt = min(now, _hour_key(t) + 3600)
+            self._bucket(t)["burn_s"] += nxt - t
+            t = nxt
+        self._burn_accounted_until = now
+
+    def _sample(self, now: float, dt: float) -> None:
+        b = self._bucket(now)
+        out = self.outdoor_temp()
+        if out is not None:
+            _add(b, "out_sum", out)
+            _add(b, "out_n", 1)
+        burning = self.burner_on and self._open_cycle() is not None
+        if burning:
+            mod = self.modulation()
+            if mod is not None:
+                _add(b, "mod_sum", mod)
+                _add(b, "mod_n", 1)
+                if mod <= MOD_LOW_PCT:
+                    _add(b, "mod_low_n", 1)
+            pw = self.heat_power()
+            if pw:
+                _add(b, "kwh", pw * dt / 3600)
+            ret = self.return_temp()
+            if ret is not None:
+                b["smp_s"] = b.get("smp_s", 0.0) + dt
+                if ret <= self.return_threshold:
+                    b["cond_s"] = b.get("cond_s", 0.0) + dt
+                # Highest return seen while burning (diagnostics; max, not sum)
+                b["ret_max"] = max(b.get("ret_max", ret), ret)
+            d = self.delta_t()
+            if d is not None:
+                _add(b, "dt_sum", d)
+                _add(b, "dt_n", 1)
+            cyc = self._open_cycle()
+            flow, target = self.flow_temp(), self.flow_target()
+            if flow is not None and cyc is not None and now - cyc["start"] >= FLOW_SETTLE_S:
+                _add(b, "fl_sum", flow)
+                _add(b, "fl_n", 1)
+                if target is not None:
+                    _add(b, "dev_sum", flow - target)
+                    _add(b, "dev_n", 1)
+        # Some boilers report 0 / the minimum / a frozen value while idle,
+        # which would bend the fitted curve.
+        target = self.flow_target()
+        only_burning = self._opt(CONF_TARGET_ONLY_BURNING, DEFAULT_TARGET_ONLY_BURNING)
+        if (
+            target is not None
+            and target >= MIN_VALID_FLOW_TARGET
+            and (burning or not only_burning)
+        ):
+            _add(b, "tgt_sum", target)
+            _add(b, "tgt_n", 1)
+            if self.regulation_mode == MODE_CURVE:
+                _add(b, "th_n", 1)
+
+    def _prune(self, now: float) -> None:
+        cut_c = now - CYCLE_RETENTION_HOURS * 3600
+        if self.cycles and self.cycles[0]["start"] < cut_c:
+            self.cycles = [c for c in self.cycles if c["start"] >= cut_c or c.get("end") is None]
+        if self.demands and self.demands[0]["start"] < cut_c:
+            self.demands = [d for d in self.demands if d["start"] >= cut_c or d.get("end") is None]
+        cut_h = now - DAILY_RETENTION_DAYS * 86400
+        for k in [k for k in self.hours if k < cut_h]:
+            del self.hours[k]
+
+    # ------------------------------------------------------------- flags
+    @property
+    def short_cycling(self) -> bool:
+        now = dt_util.utcnow().timestamp()
+        return any(c.get("short") and c["start"] >= now - 3600 for c in self.cycles)
+
+    # ----------------------------------------------------------- statistics
+    @property
+    def status(self) -> str:
+        if not self.burner_available:
+            return STATUS_UNAVAILABLE
+        if not self.season_active:
+            return STATUS_OFF_SEASON
+        if self.burner_on:
+            return STATUS_HEATING
+        if self.dhw_active:
+            return STATUS_DHW
+        if self.has_flame and self.demand_on:
+            return STATUS_DEMAND
+        return STATUS_IDLE
+
+    def _window_cycles(self, now: float, seconds: float) -> list[dict[str, Any]]:
+        return [c for c in self.cycles if c["start"] >= now - seconds]
+
+    def _sum_hours(self, start: float, end: float, field: str) -> float:
+        return sum(v.get(field, 0) for k, v in self.hours.items() if start <= k < end)
+
+    def _avg_hours(self, start: float, end: float, sum_f: str, n_f: str) -> float | None:
+        n = self._sum_hours(start, end, n_f)
+        return _r(self._sum_hours(start, end, sum_f) / n) if n else None
+
+    def curve_points(self, hours: int = CURVE_HOURS) -> list[list[Any]]:
+        """Per hour: [outdoor avg, target avg, actual flow avg (burning) | None, mode 1=curve 0=fixed, hour start ts]."""
+        now = dt_util.utcnow().timestamp()
+        out = []
+        for k in sorted(self.hours):
+            if k < now - hours * 3600:
+                continue
+            v = self.hours[k]
+            if not v.get("tgt_n") or not v.get("out_n") or _na_hour(v):
+                continue
+            out.append(
+                [
+                    round(v["out_sum"] / v["out_n"], 1),
+                    round(v["tgt_sum"] / v["tgt_n"], 1),
+                    round(v["fl_sum"] / v["fl_n"], 1) if v.get("fl_n") else None,
+                    1 if v.get("th_n", 0) * 2 >= v["tgt_n"] else 0,
+                    k,  # hour start (epoch seconds, UTC)
+                ]
+            )
+        return out
+
+    def curve_fit(self) -> dict[str, float] | None:
+        """Linear fit target = a + b*outdoor over weather-compensated hours."""
+        pts = [(p[0], p[1]) for p in self.curve_points() if p[3] == 1]
+        if len(pts) < 6:
+            return None
+        n = len(pts)
+        mx = sum(p[0] for p in pts) / n
+        my = sum(p[1] for p in pts) / n
+        sxx = sum((p[0] - mx) ** 2 for p in pts)
+        if max(p[0] for p in pts) - min(p[0] for p in pts) < 3:
+            return None  # outdoor range too narrow for a meaningful slope
+        sxy = sum((p[0] - mx) * (p[1] - my) for p in pts)
+        b = sxy / sxx
+        a = my - b * mx
+        syy = sum((p[1] - my) ** 2 for p in pts)
+        return {
+            "slope": round(-b, 2),  # °C of flow per °C colder outside (positive)
+            "intercept": round(a, 2),
+            "raw_slope": round(b, 3),
+            "at_0": round(a, 1),
+            "at_minus_10": round(a - 10 * b, 1),
+            "r2": round((sxy * sxy) / (sxx * syy), 2) if syy > 0 else 1.0,
+            "n": n,
+        }
+
+    def _max_hours(self, start: float, end: float, field: str) -> float | None:
+        vals = [v[field] for k, v in self.hours.items() if start <= k < end and field in v]
+        return max(vals) if vals else None
+
+    def stats(self) -> dict[str, Any]:
+        """All derived statistics (cached until the next update signal)."""
+        if self._stats_cache is None:
+            self._stats_cache = self._compute_stats()
+        return self._stats_cache
+
+    def _compute_stats(self) -> dict[str, Any]:
+        now = dt_util.utcnow().timestamp()
+        self._account_burn(now)
+        day = 86400
+        win = self._window_cycles(now, day)
+        closed = [c for c in win if c.get("end") is not None]
+        burns = [c["end"] - c["start"] for c in closed if not c.get("partial")]
+        offs = [c["off_s"] for c in win if c.get("off_s") is not None]
+        if self.has_flame and self.demands:
+            # Measure pauses between burns within the same heat demand.
+            offs = [c["off_s"] for c in win if c.get("off_s") is not None and self._in_one_demand(c["start"] - c["off_s"], c["start"])]
+
+        h_start = _hour_key(now) - 23 * 3600
+        burn_24 = self._sum_hours(h_start, now + 1, "burn_s")
+        smp = self._sum_hours(h_start, now + 1, "smp_s")
+        cond = self._sum_hours(h_start, now + 1, "cond_s")
+        span = now - max(h_start, self.earliest_ts() or h_start)
+
+        today_start = dt_util.start_of_local_day().timestamp()
+        today = [c for c in self.cycles if c["start"] >= today_start]
+        open_c = self._open_cycle()
+        last = self._last_closed_cycle()
+
+        reg = self.regression()
+        hdd = self.burn_per_hdd(7)
+        dem_24 = self._demand_seconds(now - day, now)
+        flame_24, n_starts = self._burn_in_demand(now - day, now)
+
+        return {
+            "cycles_today": len(today),
+            "short_cycles_today": sum(1 for c in today if c.get("short")),
+            "cycles_24h": len(win),
+            "cycles_per_hour": _r(len(win) / max(min(span, day) / 3600, 1), 2),
+            # medians: one long burn or the pause over night must not dominate
+            "avg_burn_min": _r(median(burns) / 60) if burns else None,
+            "avg_off_min": _r(median(offs) / 60) if offs else None,
+            "duty_cycle": _r(100 * burn_24 / max(min(span, day), 60)),
+            "burn_hours_today": round(
+                self._sum_hours(_hour_key(today_start), now + 1, "burn_s") / 3600, 2
+            ),
+            "last_burn_min": _r((last["end"] - last["start"]) / 60) if last else None,
+            "current_burn_min": _r((now - open_c["start"]) / 60) if open_c else None,
+            "condensing_ratio": _r(100 * cond / smp) if smp >= 300 else None,
+            "condensing_minutes": round(cond / 60),
+            "flow_target": _r(self.flow_target()),
+            "flow_deviation": self._avg_hours(h_start, now + 1, "dev_sum", "dev_n"),
+            "regulation_mode": self.regulation_mode,
+            "curve_slope": (cf := self.curve_fit()) and cf.get("slope"),
+            "burning_sampled_minutes": round(smp / 60),
+            "return_max_24h": _r(self._max_hours(h_start, now + 1, "ret_max")),
+            "delta_t": _r(self.delta_t()),
+            "balance_point": reg.get("balance_point") if reg else None,
+            "demand_hours_today": round(self._demand_seconds(today_start, now) / 3600, 2),
+            "flame_share": _r(min(100.0, 100 * flame_24 / dem_24))
+            if dem_24 >= 600
+            else None,
+            "starts_per_demand_hour": _r(n_starts / (dem_24 / 3600), 1) if dem_24 >= 1800 else None,
+            "inferred_starts_24h": sum(1 for c in win if c.get("inferred")),
+            "burn_per_hdd": hdd,
+            **self._extra_stats(now, h_start, today_start),
+        }
+
+    def _extra_stats(self, now: float, h_start: float, today_start: float) -> dict[str, Any]:
+        """Statistics from the optional sources: modulation / power, counters, gas."""
+        out: dict[str, Any] = {}
+        if self.cfg.get(CONF_MODULATION):
+            n = self._sum_hours(h_start, now + 1, "mod_n")
+            out["modulation"] = _r(self.modulation(), 0)
+            out["modulation_avg_24h"] = _r(self._sum_hours(h_start, now + 1, "mod_sum") / n, 0) if n else None
+            out["modulation_low_24h"] = _r(100 * self._sum_hours(h_start, now + 1, "mod_low_n") / n, 0) if n else None
+        if self.has_power:
+            out["heat_power_kw"] = _r(self.heat_power(), 1)
+            out["energy_today_kwh"] = round(self._sum_hours(_hour_key(today_start), now + 1, "kwh"), 2)
+            out["energy_per_hdd"] = self.burn_per_hdd(7, "kwh")
+        if self.cfg.get(CONF_STARTS):
+            c24 = self._sum_hours(h_start, now + 1, "cnt")
+            dem = self._demand_seconds(now - 86400, now)
+            out["boiler_starts_today"] = int(self._sum_hours(_hour_key(today_start), now + 1, "cnt"))
+            out["boiler_starts_24h"] = int(c24)
+            # per hour of heat demand when it is known, else per hour of the day
+            out["boiler_starts_per_hour"] = _r(c24 / (dem / 3600), 1) if dem >= 1800 else _r(c24 / 24, 2)
+        if self.cfg.get(CONF_GAS):
+            out["gas_today"] = round(self._sum_hours(_hour_key(today_start), now + 1, "gas"), 3)
+            out["gas_per_hdd"] = self.burn_per_hdd(7, "gas")
+        return out
+
+    def earliest_ts(self) -> float | None:
+        cands = []
+        if self.hours:
+            cands.append(min(self.hours))
+        if self.cycles:
+            cands.append(self.cycles[0]["start"])
+        return min(cands) if cands else None
+
+    def daily(self, days: int = 30) -> list[dict[str, Any]]:
+        """Per local day aggregates (oldest first)."""
+        agg: dict[str, dict[str, float]] = {}
+        for k, v in self.hours.items():
+            d = dt_util.as_local(dt_util.utc_from_timestamp(k)).date().isoformat()
+            a = agg.setdefault(d, {**_new_bucket(), "ok_n": 0})
+            for f in _new_bucket():
+                a[f] += v.get(f, 0)
+            if not _na_hour(v):
+                a["ok_n"] += v.get("out_n", 0)
+        out = []
+        for d in sorted(agg)[-days:]:
+            a = agg[d]
+            out.append(
+                {
+                    "date": d,
+                    "burn_h": round(a["burn_s"] / 3600, 2),
+                    "demand_h": round(a["dem_s"] / 3600, 2),
+                    "kwh": round(a["kwh"], 2),
+                    "gas": round(a["gas"], 3),
+                    "starts": int(a["cnt"]),
+                    "cycles": int(a["cycles"]),
+                    "short": int(a["short"]),
+                    "outdoor": _r(a["out_sum"] / a["out_n"]) if a["out_n"] else None,
+                    "cond_pct": _r(100 * a["cond_s"] / a["smp_s"]) if a["smp_s"] >= 300 else None,
+                    "delta_t": _r(a["dt_sum"] / a["dt_n"]) if a["dt_n"] else None,
+                    "samples": int(a["out_n"]),
+                    # samples from hours in which the burner state was known
+                    "samples_ok": int(a["ok_n"]),
+                }
+            )
+        return out
+
+    def _complete_days(self, days: int) -> list[dict[str, Any]]:
+        today = dt_util.now().date().isoformat()
+        # A day counts if it is in the past and has at least ~20h of samples,
+        # not counting hours in which the burner entity was mostly unavailable.
+        return [
+            d
+            for d in self.daily(days)
+            if d["date"] != today and d["outdoor"] is not None and d["samples_ok"] >= 20 * 60 * 60 / SAMPLE_INTERVAL_SECONDS
+        ]
+
+    @property
+    def daily_metric(self) -> str:
+        """What a day's heating is measured in: kWh with modulation + power, else burn hours."""
+        return "kwh" if self.has_power else "burn_h"
+
+    def regression(self, days: int = 30) -> dict[str, float] | None:
+        """Linear fit heat = a + b*outdoor over complete days (heat: kWh or burn hours)."""
+        metric = self.daily_metric
+        ds = self._complete_days(days)
+        if metric != "burn_h":
+            # days from before the energy source was configured have no kWh
+            measured = [d for d in ds if self._measured(d, metric)]
+            if len(measured) >= 3:
+                ds = measured
+            else:
+                metric = "burn_h"
+        pts = [(d["outdoor"], d[metric]) for d in ds]
+        if len(pts) < 3:
+            return None
+        n = len(pts)
+        mx = sum(p[0] for p in pts) / n
+        my = sum(p[1] for p in pts) / n
+        sxx = sum((p[0] - mx) ** 2 for p in pts)
+        if sxx < 1:
+            return None
+        sxy = sum((p[0] - mx) * (p[1] - my) for p in pts)
+        b = sxy / sxx
+        a = my - b * mx
+        syy = sum((p[1] - my) ** 2 for p in pts)
+        r2 = (sxy * sxy) / (sxx * syy) if syy > 0 else 0.0
+        res: dict[str, Any] = {"slope": round(b, 3), "intercept": round(a, 3), "r2": round(r2, 2), "n": n, "metric": metric}
+        # A nearly flat or noisy line crosses zero anywhere (258 °C, -40 °C...):
+        # only report a balance point the data can actually support.
+        # a "day with burn": 15 min, or the energy of 15 min at ~10 kW
+        min_day = BP_MIN_BURN_H if metric == "burn_h" else BP_MIN_BURN_H * 10
+        burn_days = sum(1 for p in pts if p[1] >= min_day)
+        if n < BP_MIN_DAYS or burn_days < BP_MIN_BURN_DAYS:
+            res["balance_reason"] = "few_days"
+        elif b >= 0 or r2 < BP_MIN_R2:
+            res["balance_reason"] = "weak_fit"
+        elif not BP_RANGE[0] <= -a / b <= BP_RANGE[1]:
+            res["balance_reason"] = "out_of_range"
+        else:
+            res["balance_point"] = round(-a / b, 1)
+        return res
+
+    @staticmethod
+    def _measured(day: dict[str, Any], field: str) -> bool:
+        """A day counts for kWh/gas only if the source was recording it:
+        a day with burning but zero energy/gas predates the source."""
+        return day.get(field, 0) > 0 or day.get("burn_h", 0) < 0.05
+
+    def burn_per_hdd(self, days: int = 7, field: str = "burn_h") -> float | None:
+        """Heating (burn hours, kWh or gas) per heating degree-day, last full days."""
+        ds = self._complete_days(days + 1)[-days:]
+        if field != "burn_h":
+            ds = [d for d in ds if self._measured(d, field)]
+        hdd = sum(max(0.0, HDD_BASE - d["outdoor"]) for d in ds)
+        used = sum(d[field] for d in ds)
+        return round(used / hdd, 3) if hdd >= 1 else None
+
+    def timeline(self, hours: int = 24) -> list[list[Any]]:
+        now = dt_util.utcnow().timestamp()
+        out = []
+        for c in self.cycles:
+            end = c.get("end")
+            if (end or now) < now - hours * 3600:
+                continue
+            out.append(
+                [
+                    int(c["start"]),
+                    int(end) if end else None,
+                    1 if c.get("short") else 0,
+                    1 if c.get("inferred") else 0,
+                ]
+            )
+        return out
+
+    def demand_timeline(self, hours: int = 24) -> list[list[Any]]:
+        now = dt_util.utcnow().timestamp()
+        return [
+            [int(d["start"]), int(d["end"]) if d.get("end") else None]
+            for d in self.demands
+            if (d.get("end") or now) >= now - hours * 3600
+        ]
+
+    # ------------------------------------------------------------- outputs
+    def _notify(self, kind: str, title: str, message: str) -> None:
+        svc = str(self._opt(CONF_NOTIFY_SERVICE, DEFAULT_NOTIFY_SERVICE)).strip()
+        if not svc:
+            return
+        now = dt_util.utcnow().timestamp()
+        if now - self.last_alert.get(kind, 0) < ALERT_THROTTLE_S:
+            return
+        self.last_alert[kind] = now
+        tag = f"{DOMAIN}_{slugify(self.name)}_{kind}"
+        if svc.startswith("notify.") and self.hass.states.get(svc) is not None:
+            domain, service = "notify", "send_message"
+            data: dict[str, Any] = {"entity_id": svc, "title": title, "message": message}
+        else:
+            if "." not in svc:
+                svc = f"notify.{svc}"
+            domain, service = svc.split(".", 1)
+            data = {"title": title, "message": message, "data": {"tag": tag}}
+
+        async def _send() -> None:
+            try:
+                await self.hass.services.async_call(domain, service, data, blocking=True)
+            except Exception as err:  # noqa: BLE001 - never break monitoring
+                _LOGGER.warning("%s: notification via %s.%s failed: %s", self.name, domain, service, err)
+
+        self.hass.async_create_task(_send())
+
+    @callback
+    def _notify_entities(self) -> None:
+        self._stats_cache = None
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE.format(self.entry.entry_id))

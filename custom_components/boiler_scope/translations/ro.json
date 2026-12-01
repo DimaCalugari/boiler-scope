@@ -1,0 +1,245 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Monitorizare centrală",
+        "description": "Alege entitatea care indică funcționarea arzătorului sau cererea de căldură. Ceilalți senzori sunt opționali.",
+        "data": {
+          "name": "Nume",
+          "burner_entity": "Entitate arzător / cerere de căldură",
+          "burner_on_state": "Starea care înseamnă „arzător pornit” (text)",
+          "flame_entity": "Senzor de flacără (binary_sensor) – opțional",
+          "flow_temp_entity": "Senzor temperatură tur (°C) – opțional",
+          "return_temp_entity": "Senzor temperatură retur (°C) – opțional",
+          "flow_setpoint_entity": "Senzor tur cerut / setpoint (°C) – opțional",
+          "thermoregulation_entity": "Entitate termoreglare automată – opțional",
+          "thermoregulation_on_state": "Starea care înseamnă „termoreglare automată pornită” (text) – opțional",
+          "outdoor_temp_entity": "Senzor temperatură exterioară",
+          "season_entity": "Entitate sezon de încălzire – opțional",
+          "season_state": "Starea care înseamnă „sezon de încălzire activ” (text)",
+          "dhw_entity": "Apă caldă menajeră activă – opțional",
+          "modulation_entity": "Senzor modulație arzător (%) – opțional",
+          "max_power_kw": "Puterea maximă de încălzire a centralei (kW) – opțional",
+          "min_power_kw": "Puterea minimă de încălzire a centralei (kW) – opțional",
+          "burner_starts_entity": "Contor porniri arzător al centralei – opțional",
+          "gas_entity": "Contor gaz (consum total) – opțional"
+        },
+        "data_description": {
+          "name": "Un nume pentru această centrală. Se folosește pentru dispozitiv și pentru ID-urile entităților, ex. „Centrala” creează sensor.centrala_status.",
+          "burner_entity": "Entitatea care este ON cât arde arzătorul sau cât există cerere de căldură. Poate fi un switch (de ex. releul ESPHome care comandă centrala), un binary_sensor (flacără), un input_boolean, o entitate climate (se folosește hvac_action) sau un senzor cu stare text. Dacă alegi și un senzor de flacără mai jos, această entitate este cererea de căldură.",
+          "burner_on_state": "Starea exactă care înseamnă „arzător pornit”: „on” pentru switch / binary_sensor / input_boolean, „heating” pentru climate, sau textul exact al stării unui senzor. Pentru un senzor numeric poți folosi un prag: „>60” înseamnă pornit când valoarea e peste 60 (ex. puterea arzătorului în W), „<5” înseamnă pornit sub 5.",
+          "flame_entity": "Un binary_sensor care este ON cât arde flacăra, de ex. \"Ariston is flame on\". Dacă îl alegi, entitatea arzătorului de mai sus devine cererea de căldură și arderea se numără doar când există cerere ȘI flacără: flacăra fără cerere (apă caldă menajeră) este ignorată, la fel și pauzele pe care centrala le face singură în timp ce releul cere căldură. Senzorii de flacără din cloud ratează aprinderile scurte; dacă ai senzor de tur, o creștere bruscă a turului în timpul cererii, fără flacără raportată, se numără ca o ardere de 1 minut.",
+          "flow_temp_entity": "Temperatura apei calde care iese din centrală spre calorifere, în °C. Necesar pentru ΔT tur-retur.",
+          "return_temp_entity": "Temperatura apei care se întoarce de la calorifere în centrală, în °C. Necesar pentru procentul de condensare și alerta „Condensare pierdută”.",
+          "flow_setpoint_entity": "Temperatura de tur pe care o urmărește centrala, în °C – ex. „Ariston CH flow setpoint temp”. Cu termoreglarea automată PORNITĂ urmează curba de compensare climatică; OPRITĂ, e temperatura de tur fixă setată de tine. Activează comparația tur real vs cerut și graficul curbei.",
+          "thermoregulation_entity": "Entitatea care pornește/oprește compensarea climatică a centralei – ex. „Ariston automatic thermoregulation”. Poate fi switch / binary_sensor sau un select / senzor cu stare text (completează starea potrivită mai jos). PORNIT = turul cerut urmează temperatura exterioară (curbă); OPRIT = tur fix. Cardul și graficele se adaptează la mod.",
+          "thermoregulation_on_state": "Doar dacă entitatea de termoreglare e un select sau senzor: starea exactă care înseamnă compensare climatică activă (ex. „auto”, „weather”). Gol = „on”.",
+          "outdoor_temp_entity": "Opțional. Permite corelația cu temperatura exterioară, punctul de echilibru, indicatorii pe grad-zi și graficul curbei de încălzire.",
+          "season_entity": "Opțional. Cât timp această entitate NU e în starea de mai jos, monitorizarea e pe pauză (nu se numără cicluri, nu se trimit alerte) – util vara, când centrala face doar apă caldă. Lasă gol pentru monitorizare tot anul.",
+          "season_state": "Starea entității de sezon care înseamnă „sezon de încălzire activ”, ex. „on” (input_boolean / switch), „heat” (climate) sau textul exact al opțiunii unui input_select. Ignorat dacă nu e aleasă o entitate de sezon.",
+          "dhw_entity": "O entitate care e PORNITĂ (sau are starea „on” / „dhw” / „hot_water”) cât timp centrala încălzește apa caldă menajeră. Timpul de flacără pe apă caldă nu se numără ca încălzire, iar starea arată „Apă caldă”. Util la centralele fără senzor separat de flacără.",
+          "modulation_entity": "Modulația curentă a arzătorului în % (ex. OpenTherm „relative modulation level”). Activează modulația medie și procentul de timp la minim. Împreună cu puterea maximă dă și puterea termică și energia în kWh.",
+          "max_power_kw": "Puterea nominală de încălzire la 100 % modulație, din plăcuța sau manualul centralei (ex. 24). Necesară pentru putere și kWh.",
+          "min_power_kw": "Puterea la modulația minimă (ex. 3,5). Opțional: dacă e completată, puterea estimată nu coboară sub ea cât timp arde.",
+          "burner_starts_entity": "Un contor de porniri ale arzătorului raportat chiar de centrală (OpenTherm, ems-esp, ebusd). E mai exact decât numărarea releului și se folosește pentru pornirile de azi și pornirile pe oră de cerere.",
+          "gas_entity": "Un contor de gaz crescător (m³ sau kWh), ex. de la un cititor de contor. Activează gazul de azi și gazul pe grad-zi. Resetarea contorului este detectată și ignorată."
+        }
+      },
+      "reconfigure": {
+        "title": "Monitorizare centrală",
+        "data": {
+          "burner_entity": "Entitate arzător / cerere de căldură",
+          "burner_on_state": "Starea care înseamnă „arzător pornit” (text)",
+          "flame_entity": "Senzor de flacără (binary_sensor) – opțional",
+          "flow_temp_entity": "Senzor temperatură tur (°C) – opțional",
+          "return_temp_entity": "Senzor temperatură retur (°C) – opțional",
+          "flow_setpoint_entity": "Senzor tur cerut / setpoint (°C) – opțional",
+          "thermoregulation_entity": "Entitate termoreglare automată – opțional",
+          "thermoregulation_on_state": "Starea care înseamnă „termoreglare automată pornită” (text) – opțional",
+          "outdoor_temp_entity": "Senzor temperatură exterioară",
+          "season_entity": "Entitate sezon de încălzire – opțional",
+          "season_state": "Starea care înseamnă „sezon de încălzire activ” (text)",
+          "dhw_entity": "Apă caldă menajeră activă – opțional",
+          "modulation_entity": "Senzor modulație arzător (%) – opțional",
+          "max_power_kw": "Puterea maximă de încălzire a centralei (kW) – opțional",
+          "min_power_kw": "Puterea minimă de încălzire a centralei (kW) – opțional",
+          "burner_starts_entity": "Contor porniri arzător al centralei – opțional",
+          "gas_entity": "Contor gaz (consum total) – opțional"
+        },
+        "data_description": {
+          "burner_entity": "Entitatea care este ON cât arde arzătorul sau cât există cerere de căldură. Poate fi un switch (de ex. releul ESPHome care comandă centrala), un binary_sensor (flacără), un input_boolean, o entitate climate (se folosește hvac_action) sau un senzor cu stare text. Dacă alegi și un senzor de flacără mai jos, această entitate este cererea de căldură.",
+          "burner_on_state": "Starea exactă care înseamnă „arzător pornit”: „on” pentru switch / binary_sensor / input_boolean, „heating” pentru climate, sau textul exact al stării unui senzor. Pentru un senzor numeric poți folosi un prag: „>60” înseamnă pornit când valoarea e peste 60 (ex. puterea arzătorului în W), „<5” înseamnă pornit sub 5.",
+          "flame_entity": "Un binary_sensor care este ON cât arde flacăra, de ex. \"Ariston is flame on\". Dacă îl alegi, entitatea arzătorului de mai sus devine cererea de căldură și arderea se numără doar când există cerere ȘI flacără: flacăra fără cerere (apă caldă menajeră) este ignorată, la fel și pauzele pe care centrala le face singură în timp ce releul cere căldură. Senzorii de flacără din cloud ratează aprinderile scurte; dacă ai senzor de tur, o creștere bruscă a turului în timpul cererii, fără flacără raportată, se numără ca o ardere de 1 minut.",
+          "flow_temp_entity": "Temperatura apei calde care iese din centrală spre calorifere, în °C. Necesar pentru ΔT tur-retur.",
+          "return_temp_entity": "Temperatura apei care se întoarce de la calorifere în centrală, în °C. Necesar pentru procentul de condensare și alerta „Condensare pierdută”.",
+          "flow_setpoint_entity": "Temperatura de tur pe care o urmărește centrala, în °C – ex. „Ariston CH flow setpoint temp”. Cu termoreglarea automată PORNITĂ urmează curba de compensare climatică; OPRITĂ, e temperatura de tur fixă setată de tine. Activează comparația tur real vs cerut și graficul curbei.",
+          "thermoregulation_entity": "Entitatea care pornește/oprește compensarea climatică a centralei – ex. „Ariston automatic thermoregulation”. Poate fi switch / binary_sensor sau un select / senzor cu stare text (completează starea potrivită mai jos). PORNIT = turul cerut urmează temperatura exterioară (curbă); OPRIT = tur fix. Cardul și graficele se adaptează la mod.",
+          "thermoregulation_on_state": "Doar dacă entitatea de termoreglare e un select sau senzor: starea exactă care înseamnă compensare climatică activă (ex. „auto”, „weather”). Gol = „on”.",
+          "outdoor_temp_entity": "Opțional. Permite corelația cu temperatura exterioară, punctul de echilibru, indicatorii pe grad-zi și graficul curbei de încălzire.",
+          "season_entity": "Opțional. Cât timp această entitate NU e în starea de mai jos, monitorizarea e pe pauză (nu se numără cicluri, nu se trimit alerte) – util vara, când centrala face doar apă caldă. Lasă gol pentru monitorizare tot anul.",
+          "season_state": "Starea entității de sezon care înseamnă „sezon de încălzire activ”, ex. „on” (input_boolean / switch), „heat” (climate) sau textul exact al opțiunii unui input_select. Ignorat dacă nu e aleasă o entitate de sezon.",
+          "dhw_entity": "O entitate care e PORNITĂ (sau are starea „on” / „dhw” / „hot_water”) cât timp centrala încălzește apa caldă menajeră. Timpul de flacără pe apă caldă nu se numără ca încălzire, iar starea arată „Apă caldă”. Util la centralele fără senzor separat de flacără.",
+          "modulation_entity": "Modulația curentă a arzătorului în % (ex. OpenTherm „relative modulation level”). Activează modulația medie și procentul de timp la minim. Împreună cu puterea maximă dă și puterea termică și energia în kWh.",
+          "max_power_kw": "Puterea nominală de încălzire la 100 % modulație, din plăcuța sau manualul centralei (ex. 24). Necesară pentru putere și kWh.",
+          "min_power_kw": "Puterea la modulația minimă (ex. 3,5). Opțional: dacă e completată, puterea estimată nu coboară sub ea cât timp arde.",
+          "burner_starts_entity": "Un contor de porniri ale arzătorului raportat chiar de centrală (OpenTherm, ems-esp, ebusd). E mai exact decât numărarea releului și se folosește pentru pornirile de azi și pornirile pe oră de cerere.",
+          "gas_entity": "Un contor de gaz crescător (m³ sau kWh), ex. de la un cititor de contor. Activează gazul de azi și gazul pe grad-zi. Resetarea contorului este detectată și ignorată."
+        },
+        "description": "Alege entitatea care indică funcționarea arzătorului sau cererea de căldură. Ceilalți senzori sunt opționali."
+      }
+    },
+    "abort": {
+      "already_configured": "Această entitate de arzător e deja monitorizată.",
+      "reconfigure_successful": "Reconfigurat."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Reglaje și alerte",
+        "data": {
+          "short_cycle_minutes": "Prag short-cycling (minute)",
+          "return_threshold": "Prag temperatură retur (°C)",
+          "return_hot_minutes": "Retur prea cald timp de (minute)",
+          "min_burn_seconds": "Ignoră arderile mai scurte de (secunde)",
+          "notify_service": "Serviciu de notificare (text) – opțional",
+          "target_only_burning": "Citește ținta de tur doar în timpul arderii (pornit/oprit)"
+        },
+        "data_description": {
+          "short_cycle_minutes": "În minute. Dacă arzătorul repornește mai repede de atât după ce s-a oprit, pornirea e numărată ca short-cycle și se dă alertă. Implicit 10 min.",
+          "return_threshold": "În °C. Peste această temperatură a returului, o centrală în condensare nu mai condensează și pierde din randament (≈ 55 °C la gaz natural). Implicit 53 °C.",
+          "return_hot_minutes": "În minute. Cât timp trebuie să stea returul peste prag, cu arzătorul pornit, până apare alerta „Condensare pierdută”. Vârfurile scurte sunt ignorate. Implicit 15 min.",
+          "min_burn_seconds": "În secunde. Arderile mai scurte de atât sunt considerate impulsuri false de releu sau aprinderi ratate și sunt eliminate complet din statistici. Implicit 20 s.",
+          "notify_service": "Unde se trimit alertele push, ex. notify.mobile_app_telefon (sau o entitate notify). Gol = fără notificări push – evenimentele și binary sensor-ii funcționează oricum. Maxim o alertă pe oră pentru fiecare tip.",
+          "target_only_burning": "Când e pornit, ținta de tur folosită pentru graficul și panta curbei de încălzire se citește doar cât timp arde arzătorul. Unele centrale raportează 0, minimul sau o valoare înghețată în pauze, ceea ce strică panta calculată. Oprește opțiunea dacă centrala ta raportează mereu ținta reală. Valorile sub 10 °C sunt ignorate oricum. Implicit pornit."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "status": {
+        "name": "Stare",
+        "state": {
+          "heating": "Încălzește",
+          "idle": "În așteptare",
+          "off_season": "În afara sezonului",
+          "unavailable": "Indisponibil",
+          "demand": "Cerere, flacără stinsă",
+          "hot_water": "Apă caldă"
+        }
+      },
+      "cycles_today": {
+        "name": "Cicluri azi"
+      },
+      "short_cycles_today": {
+        "name": "Short-cycles azi"
+      },
+      "cycles_per_hour": {
+        "name": "Cicluri pe oră (24h)"
+      },
+      "avg_burn": {
+        "name": "Durată medie ardere (24h)"
+      },
+      "avg_off": {
+        "name": "Durată medie pauză (24h)"
+      },
+      "last_burn": {
+        "name": "Durata ultimei arderi"
+      },
+      "duty_cycle": {
+        "name": "Factor de funcționare (24h)"
+      },
+      "burn_time_today": {
+        "name": "Timp de ardere azi"
+      },
+      "demand_time_today": {
+        "name": "Timp cu cerere de căldură azi"
+      },
+      "flame_share": {
+        "name": "Ponderea flăcării din cerere (24 h)"
+      },
+      "starts_per_demand_hour": {
+        "name": "Aprinderi pe oră de cerere (24 h)"
+      },
+      "condensing_ratio": {
+        "name": "Procent în condensare (24h)"
+      },
+      "delta_t": {
+        "name": "ΔT tur-retur"
+      },
+      "balance_point": {
+        "name": "Punct de echilibru"
+      },
+      "burn_per_hdd": {
+        "name": "Ore ardere pe grad-zi (7z)"
+      },
+      "regulation_mode": {
+        "name": "Mod reglare",
+        "state": {
+          "weather_compensation": "Compensare climatică",
+          "fixed": "Tur fix"
+        }
+      },
+      "flow_deviation": {
+        "name": "Tur real vs cerut (24h)"
+      },
+      "curve_slope": {
+        "name": "Panta curbei de încălzire"
+      },
+      "heat_power": {
+        "name": "Putere termică"
+      },
+      "energy_today": {
+        "name": "Energie termică azi"
+      },
+      "energy_per_hdd": {
+        "name": "Energie termică pe grad-zi (7z)"
+      },
+      "modulation": {
+        "name": "Modulație"
+      },
+      "modulation_avg": {
+        "name": "Modulație medie (24h)"
+      },
+      "modulation_low": {
+        "name": "Timp la modulație minimă (24h)"
+      },
+      "boiler_starts_today": {
+        "name": "Porniri centrală azi"
+      },
+      "boiler_starts_per_hour": {
+        "name": "Porniri centrală pe oră de cerere"
+      },
+      "gas_today": {
+        "name": "Gaz azi"
+      },
+      "gas_per_hdd": {
+        "name": "Gaz pe grad-zi (7z)"
+      }
+    },
+    "binary_sensor": {
+      "burner": {
+        "name": "Arzător"
+      },
+      "short_cycling": {
+        "name": "Short-cycling"
+      },
+      "condensation_lost": {
+        "name": "Condensare pierdută"
+      }
+    }
+  },
+  "services": {
+    "reset_statistics": {
+      "name": "Resetează statisticile",
+      "description": "Șterge ciclurile și statisticile salvate.",
+      "fields": {
+        "entry_id": {
+          "name": "Entry ID",
+          "description": "Limitează la aceste intrări (gol = toate)."
+        }
+      }
+    }
+  }
+}

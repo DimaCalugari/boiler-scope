@@ -1,0 +1,245 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Boiler Scope",
+        "description": "Choose an entity that reports firing or heat demand. The other sensors are optional.",
+        "data": {
+          "name": "Name",
+          "burner_entity": "Burner / heat-demand entity",
+          "burner_on_state": "State meaning \"burner on\" (text)",
+          "flame_entity": "Flame sensor (binary_sensor) – optional",
+          "flow_temp_entity": "Flow temperature sensor (°C) – optional",
+          "return_temp_entity": "Return temperature sensor (°C) – optional",
+          "flow_setpoint_entity": "Flow target / setpoint sensor (°C) – optional",
+          "thermoregulation_entity": "Automatic thermoregulation entity – optional",
+          "thermoregulation_on_state": "State meaning \"automatic thermoregulation on\" (text) – optional",
+          "outdoor_temp_entity": "Outdoor temperature sensor",
+          "season_entity": "Heating-season entity – optional",
+          "season_state": "State meaning \"heating season active\" (text)",
+          "dhw_entity": "Domestic hot water active – optional",
+          "modulation_entity": "Burner modulation sensor (%) – optional",
+          "max_power_kw": "Boiler maximum heating power (kW) – optional",
+          "min_power_kw": "Boiler minimum heating power (kW) – optional",
+          "burner_starts_entity": "Boiler burner-starts counter – optional",
+          "gas_entity": "Gas meter (total consumption) – optional"
+        },
+        "data_description": {
+          "name": "A name for this boiler. It is used for the device and for the entity IDs, e.g. \"Centrala\" creates sensor.centrala_status.",
+          "burner_entity": "The entity that is ON while the burner fires or while there is heat demand. It can be a switch (e.g. the ESPHome relay that drives the boiler), a binary_sensor (flame), an input_boolean, a climate entity (its hvac_action is used) or a sensor with a text state. If you also set a flame sensor below, this entity is the heat demand.",
+          "burner_on_state": "The exact state that means \"burner on\". Use \"on\" for switch / binary_sensor / input_boolean, \"heating\" for a climate entity, or the exact text of a sensor's state. For a numeric sensor you can use a threshold: \">60\" means on when the value is above 60 (e.g. burner power in W), \"<5\" means on when below 5.",
+          "flame_entity": "A binary_sensor that is ON while the flame burns, e.g. \"Ariston is flame on\". When set, the burner entity above is treated as heat demand and a burn is counted only while there is demand AND flame: the flame without demand (domestic hot water) is ignored, and so are the pauses the boiler makes on its own while the relay still asks for heat. Cloud flame sensors miss short ignitions; with a flow temperature sensor set, a sudden flow rise during demand with no reported flame is counted as a 1-minute burn.",
+          "flow_temp_entity": "Temperature of the hot water leaving the boiler towards the radiators, in °C. Needed for the flow-return ΔT.",
+          "return_temp_entity": "Temperature of the water coming back from the radiators into the boiler, in °C. Needed for the condensing ratio and the \"Condensation lost\" alert.",
+          "flow_setpoint_entity": "The flow temperature the boiler is aiming for, in °C – e.g. \"Ariston CH flow setpoint temp\". With automatic thermoregulation ON it follows the weather-compensation curve; with it OFF it is the fixed flow temperature you set. Enables flow-vs-target and the heating-curve chart.",
+          "thermoregulation_entity": "The entity that turns the boiler's weather compensation on/off – e.g. \"Ariston automatic thermoregulation\". It can be a switch / binary_sensor, or a select / sensor with a text state (set the matching state below). ON = the flow target follows the outdoor temperature (curve); OFF = fixed flow. The card and charts adapt to the mode.",
+          "thermoregulation_on_state": "Only needed when the thermoregulation entity is a select or sensor: the exact state that means weather compensation is active (e.g. \"auto\", \"weather\"). Empty = \"on\".",
+          "outdoor_temp_entity": "Optional. Enables outdoor-temperature correlation, the balance point, degree-day metrics, and the heating-curve chart.",
+          "season_entity": "Optional. While this entity is NOT in the state below, monitoring is paused (no cycles counted, no alerts) – useful in summer when the boiler only makes hot water. Leave empty to monitor all year.",
+          "season_state": "The state of the heating-season entity that means \"heating season active\", e.g. \"on\" (input_boolean / switch), \"heat\" (climate) or the exact option text of an input_select. Ignored if no heating-season entity is selected.",
+          "dhw_entity": "An entity that is ON (or equals \"on\" / \"dhw\" / \"hot_water\") while the boiler heats domestic hot water. Flame time during hot water is not counted as heating, and the status shows \"Hot water\". Useful for combi boilers without a separate flame sensor.",
+          "modulation_entity": "The burner's current modulation in % (e.g. OpenTherm \"relative modulation level\"). Enables the average modulation and the share of time at minimum. Together with the maximum power it also gives the heat power and the energy in kWh.",
+          "max_power_kw": "Nominal heating power of the boiler at 100 % modulation, from its data plate or manual (e.g. 24). Needed for heat power and kWh.",
+          "min_power_kw": "Heating power at minimum modulation (e.g. 3.5). Optional: when set, the estimated power never drops below it while burning.",
+          "burner_starts_entity": "A counter of burner starts reported by the boiler itself (OpenTherm, ems-esp, ebusd). It is more accurate than counting the relay, and is used for starts today and starts per demand hour.",
+          "gas_entity": "A total-increasing gas meter (m³ or kWh), e.g. from a meter reader. Enables gas today and gas per degree-day. A meter reset is detected and ignored."
+        }
+      },
+      "reconfigure": {
+        "title": "Boiler Scope",
+        "data": {
+          "burner_entity": "Burner / heat-demand entity",
+          "burner_on_state": "State meaning \"burner on\" (text)",
+          "flame_entity": "Flame sensor (binary_sensor) – optional",
+          "flow_temp_entity": "Flow temperature sensor (°C) – optional",
+          "return_temp_entity": "Return temperature sensor (°C) – optional",
+          "flow_setpoint_entity": "Flow target / setpoint sensor (°C) – optional",
+          "thermoregulation_entity": "Automatic thermoregulation entity – optional",
+          "thermoregulation_on_state": "State meaning \"automatic thermoregulation on\" (text) – optional",
+          "outdoor_temp_entity": "Outdoor temperature sensor",
+          "season_entity": "Heating-season entity – optional",
+          "season_state": "State meaning \"heating season active\" (text)",
+          "dhw_entity": "Domestic hot water active – optional",
+          "modulation_entity": "Burner modulation sensor (%) – optional",
+          "max_power_kw": "Boiler maximum heating power (kW) – optional",
+          "min_power_kw": "Boiler minimum heating power (kW) – optional",
+          "burner_starts_entity": "Boiler burner-starts counter – optional",
+          "gas_entity": "Gas meter (total consumption) – optional"
+        },
+        "data_description": {
+          "burner_entity": "The entity that is ON while the burner fires or while there is heat demand. It can be a switch (e.g. the ESPHome relay that drives the boiler), a binary_sensor (flame), an input_boolean, a climate entity (its hvac_action is used) or a sensor with a text state. If you also set a flame sensor below, this entity is the heat demand.",
+          "burner_on_state": "The exact state that means \"burner on\". Use \"on\" for switch / binary_sensor / input_boolean, \"heating\" for a climate entity, or the exact text of a sensor's state. For a numeric sensor you can use a threshold: \">60\" means on when the value is above 60 (e.g. burner power in W), \"<5\" means on when below 5.",
+          "flame_entity": "A binary_sensor that is ON while the flame burns, e.g. \"Ariston is flame on\". When set, the burner entity above is treated as heat demand and a burn is counted only while there is demand AND flame: the flame without demand (domestic hot water) is ignored, and so are the pauses the boiler makes on its own while the relay still asks for heat. Cloud flame sensors miss short ignitions; with a flow temperature sensor set, a sudden flow rise during demand with no reported flame is counted as a 1-minute burn.",
+          "flow_temp_entity": "Temperature of the hot water leaving the boiler towards the radiators, in °C. Needed for the flow-return ΔT.",
+          "return_temp_entity": "Temperature of the water coming back from the radiators into the boiler, in °C. Needed for the condensing ratio and the \"Condensation lost\" alert.",
+          "flow_setpoint_entity": "The flow temperature the boiler is aiming for, in °C – e.g. \"Ariston CH flow setpoint temp\". With automatic thermoregulation ON it follows the weather-compensation curve; with it OFF it is the fixed flow temperature you set. Enables flow-vs-target and the heating-curve chart.",
+          "thermoregulation_entity": "The entity that turns the boiler's weather compensation on/off – e.g. \"Ariston automatic thermoregulation\". It can be a switch / binary_sensor, or a select / sensor with a text state (set the matching state below). ON = the flow target follows the outdoor temperature (curve); OFF = fixed flow. The card and charts adapt to the mode.",
+          "thermoregulation_on_state": "Only needed when the thermoregulation entity is a select or sensor: the exact state that means weather compensation is active (e.g. \"auto\", \"weather\"). Empty = \"on\".",
+          "outdoor_temp_entity": "Optional. Enables outdoor-temperature correlation, the balance point, degree-day metrics, and the heating-curve chart.",
+          "season_entity": "Optional. While this entity is NOT in the state below, monitoring is paused (no cycles counted, no alerts) – useful in summer when the boiler only makes hot water. Leave empty to monitor all year.",
+          "season_state": "The state of the heating-season entity that means \"heating season active\", e.g. \"on\" (input_boolean / switch), \"heat\" (climate) or the exact option text of an input_select. Ignored if no heating-season entity is selected.",
+          "dhw_entity": "An entity that is ON (or equals \"on\" / \"dhw\" / \"hot_water\") while the boiler heats domestic hot water. Flame time during hot water is not counted as heating, and the status shows \"Hot water\". Useful for combi boilers without a separate flame sensor.",
+          "modulation_entity": "The burner's current modulation in % (e.g. OpenTherm \"relative modulation level\"). Enables the average modulation and the share of time at minimum. Together with the maximum power it also gives the heat power and the energy in kWh.",
+          "max_power_kw": "Nominal heating power of the boiler at 100 % modulation, from its data plate or manual (e.g. 24). Needed for heat power and kWh.",
+          "min_power_kw": "Heating power at minimum modulation (e.g. 3.5). Optional: when set, the estimated power never drops below it while burning.",
+          "burner_starts_entity": "A counter of burner starts reported by the boiler itself (OpenTherm, ems-esp, ebusd). It is more accurate than counting the relay, and is used for starts today and starts per demand hour.",
+          "gas_entity": "A total-increasing gas meter (m³ or kWh), e.g. from a meter reader. Enables gas today and gas per degree-day. A meter reset is detected and ignored."
+        },
+        "description": "Choose an entity that reports firing or heat demand. The other sensors are optional."
+      }
+    },
+    "abort": {
+      "already_configured": "This burner entity is already monitored.",
+      "reconfigure_successful": "Reconfigured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Tuning & alerts",
+        "data": {
+          "short_cycle_minutes": "Short-cycle threshold (minutes)",
+          "return_threshold": "Return temperature threshold (°C)",
+          "return_hot_minutes": "Return too hot for (minutes)",
+          "min_burn_seconds": "Ignore burns shorter than (seconds)",
+          "notify_service": "Notification service (text) – optional",
+          "target_only_burning": "Sample flow target only while burning (on/off)"
+        },
+        "data_description": {
+          "short_cycle_minutes": "In minutes. If the burner starts again sooner than this after it stopped, the start is counted as a short cycle and an alert is raised. Default 10 min.",
+          "return_threshold": "In °C. Above this return temperature a condensing boiler stops condensing and loses efficiency (≈ 55 °C for natural gas). Default 53 °C.",
+          "return_hot_minutes": "In minutes. How long the return must stay above the threshold, while the burner is on, before the \"Condensation lost\" alert is raised. Short peaks are ignored. Default 15 min.",
+          "min_burn_seconds": "In seconds. Burns shorter than this are treated as relay glitches or failed ignitions and are removed completely from the statistics. Default 20 s.",
+          "notify_service": "Where to send push alerts, e.g. notify.mobile_app_my_phone (or a notify entity). Leave empty for no push notifications – events and binary sensors work either way. Max one alert per hour per type.",
+          "target_only_burning": "When on, the flow target used for the heating-curve chart and slope is sampled only while the burner is firing. Some boilers report 0, the minimum or a frozen value while idle, which bends the fitted curve. Turn it off if your boiler always reports the real target. Values below 10 °C are ignored either way. Default on."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "status": {
+        "name": "Status",
+        "state": {
+          "heating": "Heating",
+          "idle": "Idle",
+          "off_season": "Off season",
+          "unavailable": "Unavailable",
+          "demand": "Demand, flame off",
+          "hot_water": "Hot water"
+        }
+      },
+      "cycles_today": {
+        "name": "Cycles today"
+      },
+      "short_cycles_today": {
+        "name": "Short cycles today"
+      },
+      "cycles_per_hour": {
+        "name": "Cycles per hour (24h)"
+      },
+      "avg_burn": {
+        "name": "Average burn time (24h)"
+      },
+      "avg_off": {
+        "name": "Average off time (24h)"
+      },
+      "last_burn": {
+        "name": "Last burn duration"
+      },
+      "duty_cycle": {
+        "name": "Duty cycle (24h)"
+      },
+      "burn_time_today": {
+        "name": "Burn time today"
+      },
+      "demand_time_today": {
+        "name": "Heat demand time today"
+      },
+      "flame_share": {
+        "name": "Flame share of demand (24 h)"
+      },
+      "starts_per_demand_hour": {
+        "name": "Ignitions per demand hour (24 h)"
+      },
+      "condensing_ratio": {
+        "name": "Condensing ratio (24h)"
+      },
+      "delta_t": {
+        "name": "Flow-return ΔT"
+      },
+      "balance_point": {
+        "name": "Balance point"
+      },
+      "burn_per_hdd": {
+        "name": "Burn hours per degree-day (7d)"
+      },
+      "regulation_mode": {
+        "name": "Regulation mode",
+        "state": {
+          "weather_compensation": "Weather compensation",
+          "fixed": "Fixed flow temperature"
+        }
+      },
+      "flow_deviation": {
+        "name": "Flow vs target (24h)"
+      },
+      "curve_slope": {
+        "name": "Heating curve slope"
+      },
+      "heat_power": {
+        "name": "Heat power"
+      },
+      "energy_today": {
+        "name": "Heat energy today"
+      },
+      "energy_per_hdd": {
+        "name": "Heat energy per degree-day (7d)"
+      },
+      "modulation": {
+        "name": "Modulation"
+      },
+      "modulation_avg": {
+        "name": "Average modulation (24h)"
+      },
+      "modulation_low": {
+        "name": "Time at minimum modulation (24h)"
+      },
+      "boiler_starts_today": {
+        "name": "Boiler starts today"
+      },
+      "boiler_starts_per_hour": {
+        "name": "Boiler starts per demand hour"
+      },
+      "gas_today": {
+        "name": "Gas today"
+      },
+      "gas_per_hdd": {
+        "name": "Gas per degree-day (7d)"
+      }
+    },
+    "binary_sensor": {
+      "burner": {
+        "name": "Burner"
+      },
+      "short_cycling": {
+        "name": "Short-cycling"
+      },
+      "condensation_lost": {
+        "name": "Condensation lost"
+      }
+    }
+  },
+  "services": {
+    "reset_statistics": {
+      "name": "Reset statistics",
+      "description": "Clears stored cycles and statistics.",
+      "fields": {
+        "entry_id": {
+          "name": "Entry ID",
+          "description": "Limit to these config entries (empty = all)."
+        }
+      }
+    }
+  }
+}

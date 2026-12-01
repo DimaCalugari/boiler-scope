@@ -1,0 +1,16 @@
+{
+  "domain": "boiler_scope",
+  "name": "Boiler Scope",
+  "after_dependencies": [
+    "frontend",
+    "http",
+    "lovelace"
+  ],
+  "codeowners": [],
+  "config_flow": true,
+  "documentation": "https://github.com/sandreialexandru/Boiler-Monitoring-for-Home-Assistant",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "requirements": [],
+  "version": "1.0.0"
+}
